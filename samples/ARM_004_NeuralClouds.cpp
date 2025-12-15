@@ -1754,8 +1754,8 @@ struct BrickCache {
       });
       buf.cmdDispatch(groups[pass],
                       {.buffers = {buffers, std::size(buffers)},
-                       .buffersSrcStages = lvk::PipelineStageFlags(lvk::PipelineStageBits_Fragment | lvk::PipelineStageBits_Compute |
-                                                                   lvk::PipelineStageBits_Transfer)});
+                       .buffersSrcStages = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                           VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT});
     }
     return isCooperative ? (1u << kBrickLods) - 1 : isGraphDue ? 1u << graphLod : 0u;
   }
@@ -2893,17 +2893,17 @@ VULKAN_APP_MAIN {
   });
 
   lvk::Holder<lvk::SamplerHandle> samplerClamp = ctx->createSampler({
-      .wrapU = lvk::SamplerWrap_Clamp,
-      .wrapV = lvk::SamplerWrap_Clamp,
-      .wrapW = lvk::SamplerWrap_Clamp,
+      .wrapU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .wrapV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .wrapW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
       .debugName = "Sampler: clamp",
   });
 
   lvk::Holder<lvk::SamplerHandle> samplerRepeat = ctx->createSampler({
-      .mipMap = lvk::SamplerMip_Linear,
-      .wrapU = lvk::SamplerWrap_Repeat,
-      .wrapV = lvk::SamplerWrap_Repeat,
-      .wrapW = lvk::SamplerWrap_Repeat,
+      .mipMap = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+      .wrapU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+      .wrapV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+      .wrapW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
       .debugName = "Sampler: repeat",
   });
 
@@ -2989,7 +2989,7 @@ VULKAN_APP_MAIN {
         .smVert = smFullscreenVert,
         .smFrag = sm,
         .color = {{.format = format}},
-        .cullMode = lvk::CullMode_None,
+        .cullMode = VK_CULL_MODE_NONE,
         .debugName = debugName,
     });
     return Program<lvk::RenderPipelineHandle>{.sm = std::move(sm), .pipeline = std::move(pipeline)};
@@ -3298,7 +3298,7 @@ VULKAN_APP_MAIN {
     const lvk::BufferHandle bufInstances = cloudSet.bufInstances;
 
     const lvk::Dimensions dimSwapchain = ctx->getDimensions(views[0].colorTexture);
-    const lvk::SurfaceTransform surfaceTransform = ctx->getSwapchainSurfaceTransform();
+    const VkSurfaceTransformFlagBitsKHR surfaceTransform = ctx->getSwapchainSurfaceTransform();
     const lvk::Dimensions dim = lvk::isQuarterTurn(surfaceTransform) ? lvk::Dimensions{dimSwapchain.height, dimSwapchain.width, 1}
                                                                      : dimSwapchain;
 
@@ -3441,7 +3441,7 @@ VULKAN_APP_MAIN {
     sampledTextures[numClouds] = texPrevious;
 
     {
-      buf.cmdBeginRendering(lvk::RenderPass{.color = {{.loadOp = lvk::LoadOp_DontCare, .storeOp = lvk::StoreOp_Store}}},
+      buf.cmdBeginRendering(lvk::RenderPass{.color = {{.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE}}},
                             lvk::Framebuffer{.color = {{.texture = texCurrent}}},
                             {.sampledImages = {sampledTextures, numSampledTextures},
                              .buffers = {marchBuffers, cloudSet.isVoxelDecode ? size_t(3) : size_t(1)}});
@@ -3458,7 +3458,7 @@ VULKAN_APP_MAIN {
 
     const lvk::Framebuffer framebuffer = {.color = {{.texture = views[0].colorTexture}}};
 
-    buf.cmdBeginRendering(lvk::RenderPass{.color = {{.loadOp = lvk::LoadOp_DontCare, .storeOp = lvk::StoreOp_Store}}},
+    buf.cmdBeginRendering(lvk::RenderPass{.color = {{.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE}}},
                           framebuffer,
                           {.sampledImages = {texCurrent}});
     buf.cmdBindRenderPipeline(programPresent.pipeline);

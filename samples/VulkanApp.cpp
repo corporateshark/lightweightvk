@@ -572,7 +572,7 @@ VulkanApp::VulkanApp(int argc, char* argv[], const VulkanAppConfig& cfg) : cfg_(
     ImGui::GetForegroundDrawList()->AddText(
         ImVec2((size.x - textSize.x) * 0.5f, (size.y - textSize.y) * 0.5f), IM_COL32_WHITE, "Loading...");
     ImGui::PopFont();
-    buffer.cmdBeginRendering({.color = {{.loadOp = lvk::LoadOp_Clear, .clearColor = {0.0f, 0.0f, 0.0f, 1.0f}}}}, framebuffer);
+    buffer.cmdBeginRendering({.color = {{.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .clearColor = {0.0f, 0.0f, 0.0f, 1.0f}}}}, framebuffer);
     imgui_->endFrame(buffer);
     buffer.cmdEndRendering();
     ctx_->submit(buffer, framebuffer.color[0].texture);
