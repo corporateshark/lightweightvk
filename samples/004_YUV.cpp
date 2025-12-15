@@ -120,13 +120,14 @@ void createDemo(VulkanApp& app, const char* name, lvk::Format format, const char
   lvk::Holder<lvk::TextureHandle> planes[3];
   for (uint32_t p = 0; p != lvk::getNumImagePlanes(format); p++) {
     const bool isSingleChannel = !(format == lvk::Format_YUV_NV12 && p == 1);
-    const lvk::ComponentMapping grayscale = {.r = lvk::Swizzle_R, .g = lvk::Swizzle_R, .b = lvk::Swizzle_R, .a = lvk::Swizzle_1};
+    const VkComponentMapping grayscale = {
+        .r = VK_COMPONENT_SWIZZLE_R, .g = VK_COMPONENT_SWIZZLE_R, .b = VK_COMPONENT_SWIZZLE_R, .a = VK_COMPONENT_SWIZZLE_ONE};
     char debugName[256] = {0};
     (void)snprintf(debugName, sizeof(debugName) - 1, "%s (plane %u)", name, p);
     planes[p] = ctx->createTextureView(texture,
                                        {
-                                           .components = isSingleChannel ? grayscale : lvk::ComponentMapping{},
-                                           .aspect = lvk::TextureAspect(lvk::TextureAspect_Plane0 + p),
+                                           .components = isSingleChannel ? grayscale : VkComponentMapping{},
+                                           .aspect = VkImageAspectFlagBits(VK_IMAGE_ASPECT_PLANE_0_BIT << p),
                                        },
                                        debugName);
   }
@@ -136,7 +137,7 @@ void createDemo(VulkanApp& app, const char* name, lvk::Format format, const char
       .format = format,
       .texture = std::move(texture),
       .renderPipelineState = ctx->createRenderPipeline({
-          .topology = lvk::Topology_TriangleStrip,
+          .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
           .smVert = res_.vert,
           .smFrag = res_.frag,
           .specInfo = {.entries = {{.constantId = 0, .size = sizeof(uint32_t)}}, .data = &textureId, .dataSize = sizeof(textureId)},
@@ -221,7 +222,7 @@ VULKAN_APP_MAIN {
 
     lvk::ICommandBuffer& buffer = ctx->acquireCommandBuffer();
 
-    buffer.cmdBeginRendering({.color = {{.loadOp = lvk::LoadOp_DontCare}}}, framebuffer);
+    buffer.cmdBeginRendering({.color = {{.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE}}}, framebuffer);
 
     if (!res_.demos.empty()) {
       const YUVFormatDemo& demo = res_.demos[currentDemo_];
