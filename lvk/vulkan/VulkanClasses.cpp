@@ -2275,7 +2275,8 @@ lvk::VulkanPipelineBuilder& lvk::VulkanPipelineBuilder::patchControlPoints(uint3
 }
 
 lvk::VulkanPipelineBuilder& lvk::VulkanPipelineBuilder::shaderStage(VkPipelineShaderStageCreateInfo stage) {
-  if (stage.pNext) {
+  // populated stage either has a real VkShaderModule (.module) or chains a VkShaderModuleCreateInfo via .pNext
+  if (stage.pNext || stage.module) {
     LVK_ASSERT(numShaderStages_ < LVK_ARRAY_NUM_ELEMENTS(shaderStages_));
     shaderStages_[numShaderStages_++] = stage;
   }
@@ -3228,10 +3229,19 @@ void lvk::CommandBuffer::cmdBindIndexBuffer(BufferHandle indexBuffer, IndexForma
   lvk::VulkanBuffer* buf = ctx_->buffersPool_.get(indexBuffer);
 
   LVK_ASSERT(!buf || buf->vkUsageFlags_ & VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+  LVK_ASSERT_MSG(buf || ctx_->has_KHR_maintenance6_, "An empty index buffer requires `.maintenance6`");
   LVK_ASSERT_MSG(buf || bufferOffset == 0, "An empty index buffer requires a zero `bufferOffset`");
 
   const VkIndexType type = indexFormatToVkIndexType(indexFormat);
-  vkCmdBindIndexBuffer2(wrapper_->cmdBuf_, buf ? buf->vkBuffer_ : VK_NULL_HANDLE, bufferOffset, bufferSize, type);
+  const VkBuffer vkBuffer = buf ? buf->vkBuffer_ : VK_NULL_HANDLE;
+
+  if (ctx_->workaround_noMaintenance5_) {
+    // VK_KHR_maintenance5 (which exposes vkCmdBindIndexBuffer2KHR) isn't advertised on Quest 3:
+    // fall back to the original entry point; bufferSize is ignored (full buffer from offset is used)
+    vkCmdBindIndexBuffer(wrapper_->cmdBuf_, vkBuffer, bufferOffset, type);
+  } else {
+    vkCmdBindIndexBuffer2(wrapper_->cmdBuf_, vkBuffer, bufferOffset, bufferSize, type);
+  }
 }
 
 void lvk::CommandBuffer::cmdPushConstants(const void* data, size_t size, size_t offset) {
@@ -6483,24 +6493,25 @@ VkPipeline lvk::VulkanContext::getVkPipeline(RenderPipelineHandle handle, Render
       .polygonMode(polygonModeToVkPolygonMode(desc.polygonMode))
       .provokingVertex(desc.provokingVertexLast ? VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT : VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
                        has_EXT_provoking_vertex_)
-      .shaderStage(taskModule
-                       ? lvk::getPipelineShaderStageCreateInfo(VK_SHADER_STAGE_TASK_BIT_EXT, taskModule->ci, desc.entryPointTask, &si)
-                       : VkPipelineShaderStageCreateInfo{.module = VK_NULL_HANDLE})
-      .shaderStage(meshModule
-                       ? lvk::getPipelineShaderStageCreateInfo(VK_SHADER_STAGE_MESH_BIT_EXT, meshModule->ci, desc.entryPointMesh, &si)
-                       : lvk::getPipelineShaderStageCreateInfo(VK_SHADER_STAGE_VERTEX_BIT, vertModule->ci, desc.entryPointVert, &si))
+      .shaderStage(taskModule ? lvk::getPipelineShaderStageCreateInfo(
+                                    VK_SHADER_STAGE_TASK_BIT_EXT, taskModule->ci, desc.entryPointTask, &si, taskModule->sm)
+                              : VkPipelineShaderStageCreateInfo{.module = VK_NULL_HANDLE})
+      .shaderStage(meshModule ? lvk::getPipelineShaderStageCreateInfo(
+                                    VK_SHADER_STAGE_MESH_BIT_EXT, meshModule->ci, desc.entryPointMesh, &si, meshModule->sm)
+                              : lvk::getPipelineShaderStageCreateInfo(
+                                    VK_SHADER_STAGE_VERTEX_BIT, vertModule->ci, desc.entryPointVert, &si, vertModule->sm))
       .shaderStage(fragModule ? lvk::getPipelineShaderStageCreateInfo(
-                                    VK_SHADER_STAGE_FRAGMENT_BIT, fragModule->ci, desc.entryPointFrag, &si)
+                                    VK_SHADER_STAGE_FRAGMENT_BIT, fragModule->ci, desc.entryPointFrag, &si, fragModule->sm)
                               : VkPipelineShaderStageCreateInfo{.module = VK_NULL_HANDLE})
       .shaderStage(tescModule ? lvk::getPipelineShaderStageCreateInfo(
-                                    VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, tescModule->ci, desc.entryPointTesc, &si)
+                                    VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, tescModule->ci, desc.entryPointTesc, &si, tescModule->sm)
                               : VkPipelineShaderStageCreateInfo{.module = VK_NULL_HANDLE})
       .shaderStage(teseModule ? lvk::getPipelineShaderStageCreateInfo(
-                                    VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, teseModule->ci, desc.entryPointTese, &si)
+                                    VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, teseModule->ci, desc.entryPointTese, &si, teseModule->sm)
                               : VkPipelineShaderStageCreateInfo{.module = VK_NULL_HANDLE})
-      .shaderStage(geomModule
-                       ? lvk::getPipelineShaderStageCreateInfo(VK_SHADER_STAGE_GEOMETRY_BIT, geomModule->ci, desc.entryPointGeom, &si)
-                       : VkPipelineShaderStageCreateInfo{.module = VK_NULL_HANDLE})
+      .shaderStage(geomModule ? lvk::getPipelineShaderStageCreateInfo(
+                                    VK_SHADER_STAGE_GEOMETRY_BIT, geomModule->ci, desc.entryPointGeom, &si, geomModule->sm)
+                              : VkPipelineShaderStageCreateInfo{.module = VK_NULL_HANDLE})
       .cullMode(cullModeToVkCullMode(desc.cullMode))
       .frontFace(windingModeToVkFrontFace(desc.frontFace))
       .vertexInputState(ciVertexInputState)
@@ -6610,7 +6621,7 @@ VkPipeline lvk::VulkanContext::getVkPipeline(RayTracingPipelineHandle handle) {
     const ShaderModuleState* state = shaderModulesPool_.get(sm);
     if (!state || !state->ci.pCode)
       return VK_SHADER_UNUSED_KHR;
-    ciShaderStages[numShaderStages] = lvk::getPipelineShaderStageCreateInfo(flag, state->ci, "main", &siComp);
+    ciShaderStages[numShaderStages] = lvk::getPipelineShaderStageCreateInfo(flag, state->ci, "main", &siComp, state->sm);
     return numShaderStages++;
   };
 
@@ -6821,7 +6832,7 @@ VkPipeline lvk::VulkanContext::getVkPipeline(ComputePipelineHandle handle) {
     const VkComputePipelineCreateInfo ci = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .flags = 0,
-        .stage = lvk::getPipelineShaderStageCreateInfo(VK_SHADER_STAGE_COMPUTE_BIT, sm->ci, cps->desc_.entryPoint, &siComp),
+        .stage = lvk::getPipelineShaderStageCreateInfo(VK_SHADER_STAGE_COMPUTE_BIT, sm->ci, cps->desc_.entryPoint, &siComp, sm->sm),
         .layout = cps->pipelineLayout_,
         .basePipelineHandle = VK_NULL_HANDLE,
         .basePipelineIndex = -1,
@@ -7021,6 +7032,11 @@ void lvk::VulkanContext::destroy(lvk::ShaderModuleHandle handle) {
     return;
   }
 
+  if (state->sm) {
+    // a shader module can be destroyed while pipelines created using its shaders are still in use
+    // https://registry.khronos.org/vulkan/specs/1.3/html/chap9.html#vkDestroyShaderModule
+    vkDestroyShaderModule(vkDevice_, state->sm, nullptr);
+  }
   free((void*)state->ci.pCode);
 
   shaderModulesPool_.destroy(handle);
@@ -7510,8 +7526,15 @@ lvk::ShaderModuleState lvk::VulkanContext::createShaderModuleFromSPIRV(const voi
 
   memcpy((void*)ci.pCode, spirv, numBytes);
 
+  VkShaderModule sm = VK_NULL_HANDLE;
+  if (workaround_noMaintenance5_) {
+    VK_ASSERT(vkCreateShaderModule(vkDevice_, &ci, nullptr, &sm));
+    VK_ASSERT(lvk::setDebugObjectName(vkDevice_, VK_OBJECT_TYPE_SHADER_MODULE, (uint64_t)sm, debugName));
+  }
+
   return {
       .ci = ci,
+      .sm = sm,
       .pushConstantsSize = pushConstantsSize,
   };
 }
@@ -8655,7 +8678,8 @@ lvk::Result lvk::VulkanContext::initContext(const HWDeviceDesc& desc) {
   if (config_.vulkanVersion >= VulkanVersion_1_4) {
     addNextPhysicalDeviceProperties(&vkPhysicalDeviceVulkan14Properties_);
     vkFeatures13_.pNext = &vkFeatures14_;
-  } else {
+  } else if (hasExtension(VK_KHR_MAINTENANCE_6_EXTENSION_NAME, allDeviceExtensions)) {
+    // Quest 3 does not support `VK_KHR_maintenance6`
     addNextPhysicalDeviceProperties(&vkMaintenance6Properties_);
   }
 
@@ -8668,6 +8692,9 @@ lvk::Result lvk::VulkanContext::initContext(const HWDeviceDesc& desc) {
   // Adreno 840 cannot handle arrays (of any size) of combined image samplers with YCbCr immutable samplers
   workaround_noYcbcrSamplerArray_ = strstr(vkPhysicalDeviceProperties2_.properties.deviceName, "Adreno (TM) 840") != nullptr;
   workaround_noMultiInstanceTLASUpdate_ = strstr(vkPhysicalDeviceProperties2_.properties.deviceName, "Adreno (TM) 840") != nullptr;
+  // Quest 3 does not advertise VK_KHR_maintenance5: cannot rely on the shader-module-identifier pipeline path
+  // LVK must materialize a real VkShaderModule for each pipeline stage instead
+  workaround_noMaintenance5_ = !hasExtension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, allDeviceExtensions);
 
   LLOGL("Vulkan physical device: %s\n", vkPhysicalDeviceProperties2_.properties.deviceName);
   LLOGL("           API version: %i.%i.%i.%i\n",
@@ -9006,13 +9033,14 @@ lvk::Result lvk::VulkanContext::initContext(const HWDeviceDesc& desc) {
   if (config_.vulkanVersion < VulkanVersion_1_4) {
     addExtension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, nullptr);
     addExtension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, &maintenance5Features);
-    addExtension(VK_KHR_MAINTENANCE_6_EXTENSION_NAME, &maintenance6Features);
     addExtension(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME, &dynamicRenderingLocalReadFeatures);
+    addOptionalExtension(VK_KHR_MAINTENANCE_6_EXTENSION_NAME, has_KHR_maintenance6_, &maintenance6Features); // Quest 3 does not support it
     if (!addOptionalExtension(VK_KHR_INDEX_TYPE_UINT8_EXTENSION_NAME, has_8BitIndices_, &indexTypeUint8Features)) {
       addOptionalExtension(VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME, has_8BitIndices_, &indexTypeUint8Features);
     }
     addOptionalExtension(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME, has_EXT_host_image_copy_, &hostImageCopyFeatures);
   } else {
+    has_KHR_maintenance6_ = vkFeatures14_.maintenance6 == VK_TRUE; // promoted to core in Vulkan 1.4
     has_EXT_host_image_copy_ = vkFeatures14_.hostImageCopy == VK_TRUE; // promoted to core in Vulkan 1.4
   }
 #if defined(LVK_WITH_TRACY)
@@ -9306,6 +9334,23 @@ lvk::Result lvk::VulkanContext::initContext(const HWDeviceDesc& desc) {
       .ppEnabledExtensionNames = enabledDeviceExtensionNames_.data(),
       .pEnabledFeatures = &deviceFeatures10,
   };
+  if (workaround_noMaintenance5_) {
+    // Quest 3 / Adreno 740 driver bug (Vulkan 1.3.295): the first vkCreateDevice call in a process
+    // fails with VK_ERROR_FEATURE_NOT_PRESENT when requesting non-trivial features. A prior minimal
+    // vkCreateDevice + vkDestroyDevice "warms up" the driver so the real call below succeeds.
+    const float qprio = 1.0f;
+    const VkDeviceQueueCreateInfo qInfo = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                                           .queueFamilyIndex = deviceQueues_.graphicsQueueFamilyIndex,
+                                           .queueCount = 1,
+                                           .pQueuePriorities = &qprio};
+    const VkDeviceCreateInfo warmupCi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qInfo};
+    VkDevice warmupDev = VK_NULL_HANDLE;
+    vkCreateDevice(vkPhysicalDevice_, &warmupCi, nullptr, &warmupDev);
+    if (warmupDev) {
+      vkDestroyDevice(warmupDev, nullptr);
+    }
+  }
   VK_ASSERT_RETURN(vkCreateDevice(vkPhysicalDevice_, &ci, nullptr, &vkDevice_));
 
   volkLoadDevice(vkDevice_);
@@ -9651,10 +9696,11 @@ lvk::Result lvk::VulkanContext::growDescriptorPool(VulkanContext::DescriptorSet&
     };
     uint32_t numPoolSizes = 3;
     if (!immutableSamplers.empty()) {
-      // a combined image sampler of a multi-planar YCbCr format may consume several descriptors
-      const uint32_t maxCombinedImageSamplerDescriptorCount = config_.vulkanVersion >= VulkanVersion_1_4
-                                                                  ? vkPhysicalDeviceVulkan14Properties_.maxCombinedImageSamplerDescriptorCount
-                                                                  : vkMaintenance6Properties_.maxCombinedImageSamplerDescriptorCount;
+      // a combined image sampler of a multi-planar YCbCr format may consume several descriptors (at most 3, one per plane)
+      const uint32_t maxCombinedImageSamplerDescriptorCount =
+          config_.vulkanVersion >= VulkanVersion_1_4 ? vkPhysicalDeviceVulkan14Properties_.maxCombinedImageSamplerDescriptorCount
+          : has_KHR_maintenance6_                    ? vkMaintenance6Properties_.maxCombinedImageSamplerDescriptorCount
+                                                     : 3u;
       poolSizes[numPoolSizes++] = VkDescriptorPoolSize{
           VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
           maxCombinedImageSamplerDescriptorCount * (workaround_noYcbcrSamplerArray_ ? 1u : maxTextures),
