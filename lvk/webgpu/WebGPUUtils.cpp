@@ -470,6 +470,10 @@ lvk::Result translateSPIRV(const std::vector<uint32_t>& words, uint32_t maxImmed
         .push_constants_as_immediates = asImmediates,
         .immediate_size_limit = maxImmediateSize,
         .push_constants_as_storage = true,
+        // WGSL vertex and instance indices already include the bases
+        .assume_zero_base_vertex_instance = true,
+        // no multiview: layered and multiview passes render view 0
+        .assume_zero_view_index = true,
     };
     compiler.set_wgsl_options(opts);
     std::string code = compiler.compile();
