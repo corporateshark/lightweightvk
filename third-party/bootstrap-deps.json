@@ -172,7 +172,7 @@
     "source": {
         "type": "git",
         "url": "https://github.com/epezent/implot",
-        "revision": "851cdbdd60d1dfb64c23e987969694de0f547a6b"
+        "revision": "v1.1"
     }
 },
 {
