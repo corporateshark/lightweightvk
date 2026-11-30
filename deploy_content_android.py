@@ -42,6 +42,8 @@ exclude_abs = {
     os.path.join(ROOT, "third-party", "content", "src", "cloud"),
     os.path.join(ROOT, "third-party", "content", "src", "glTF-Sample-Models"),
     os.path.join(ROOT, "third-party", "content", "src", "CT_head"),
+    os.path.join(ROOT, "third-party", "content", "src", "CloudPackVDB"),
+    os.path.join(ROOT, "third-party", "content", "nvdb_train"),
 }
 
 exclude_names = {".git"}

@@ -15,6 +15,22 @@
     }
 },
 {
+    "name": "CloudPackVDB",
+    "source": {
+        "type": "archive",
+        "url": "https://github.com/rokuz/oss_assets/releases/download/CloudPackVDB/CloudPackVDB.zip",
+        "sha1": "5d01a3814a17e6ec1f00d065f72a4f462c961fe5"
+    }
+},
+{
+    "name": "nvdb",
+    "source": {
+        "type": "archive",
+        "url": "https://github.com/rokuz/oss_assets/releases/download/nvdb/nvdb.zip",
+        "sha1": "c35677ce56d39ac283ed139ff60418d1afe3a62e"
+    }
+},
+{
     "name": "bistro/PropTextures",
     "source": {
         "type": "archive",
