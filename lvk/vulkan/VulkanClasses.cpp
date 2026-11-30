@@ -3304,22 +3304,39 @@ void lvk::CommandBuffer::cmdCopyBuffer(BufferHandle srcBuffer, BufferHandle dstB
   bufferBarrier(srcBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
   bufferBarrier(dstBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
 
-  const VkBufferCopy2 copyRegion = {
-      .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
-      .srcOffset = srcOffset,
-      .dstOffset = dstOffset,
-      .size = size,
-  };
+  const bool hasDeviceAddresses = srcBuf->vkDeviceAddress_ && dstBuf->vkDeviceAddress_;
 
-  const VkCopyBufferInfo2 copyInfo = {
-      .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
-      .srcBuffer = srcBuf->vkBuffer_,
-      .dstBuffer = dstBuf->vkBuffer_,
-      .regionCount = 1,
-      .pRegions = &copyRegion,
-  };
-
-  vkCmdCopyBuffer2(wrapper_->cmdBuf_, &copyInfo);
+  if (ctx_->has_KHR_device_address_commands_ && hasDeviceAddresses) {
+    // vkCmdCopyBuffer2() is a legacy command when VK_KHR_device_address_commands is enabled
+    const VkDeviceMemoryCopyKHR memoryCopy = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_COPY_KHR,
+        .srcRange = {.address = srcBuf->vkDeviceAddress_ + srcOffset, .size = size},
+        .srcFlags = srcBuf->getVkAddressCommandFlags(),
+        .dstRange = {.address = dstBuf->vkDeviceAddress_ + dstOffset, .size = size},
+        .dstFlags = dstBuf->getVkAddressCommandFlags(),
+    };
+    const VkCopyDeviceMemoryInfoKHR copyInfo = {
+        .sType = VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_INFO_KHR,
+        .regionCount = 1,
+        .pRegions = &memoryCopy,
+    };
+    vkCmdCopyMemoryKHR(wrapper_->cmdBuf_, &copyInfo);
+  } else {
+    const VkBufferCopy2 copyRegion = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
+        .srcOffset = srcOffset,
+        .dstOffset = dstOffset,
+        .size = size,
+    };
+    const VkCopyBufferInfo2 copyInfo = {
+        .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+        .srcBuffer = srcBuf->vkBuffer_,
+        .dstBuffer = dstBuf->vkBuffer_,
+        .regionCount = 1,
+        .pRegions = &copyRegion,
+    };
+    vkCmdCopyBuffer2(wrapper_->cmdBuf_, &copyInfo);
+  }
 
   VkPipelineStageFlags2 srcStage = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
 
@@ -4075,6 +4092,8 @@ void lvk::VulkanStagingDevice::bufferSubData(VulkanBuffer& buffer, size_t dstOff
 
   // capture the destination handle: an oversized upload grows the staging buffer below (prevent dangling buffer references)
   const VkBuffer dstVkBuffer = buffer.vkBuffer_;
+  const VkDeviceAddress dstVkDeviceAddress = buffer.vkDeviceAddress_;
+  const VkAddressCommandFlagsKHR dstVkAddressFlags = buffer.getVkAddressCommandFlags();
 
   const size_t origDstOffset = dstOffset;
   const size_t origSize = size;
@@ -4094,14 +4113,30 @@ void lvk::VulkanStagingDevice::bufferSubData(VulkanBuffer& buffer, size_t dstOff
     stagingBuffer->bufferSubData(ctx_, desc.offset_, chunkSize, data);
 
     // do the transfer
-    const VkBufferCopy copy = {
-        .srcOffset = desc.offset_,
-        .dstOffset = dstOffset,
-        .size = chunkSize,
-    };
-
     const lvk::VulkanImmediateCommands::CommandBufferWrapper& wrapper = ctx_.immediate_->acquire();
-    vkCmdCopyBuffer(wrapper.cmdBuf_, stagingBuffer->vkBuffer_, dstVkBuffer, 1, &copy);
+    if (ctx_.has_KHR_device_address_commands_ && stagingBuffer->vkDeviceAddress_ && dstVkDeviceAddress) {
+      // vkCmdCopyBuffer() is a legacy command when VK_KHR_device_address_commands is enabled
+      const VkDeviceMemoryCopyKHR memoryCopy = {
+          .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_COPY_KHR,
+          .srcRange = {.address = stagingBuffer->vkDeviceAddress_ + desc.offset_, .size = chunkSize},
+          .srcFlags = stagingBuffer->getVkAddressCommandFlags(),
+          .dstRange = {.address = dstVkDeviceAddress + dstOffset, .size = chunkSize},
+          .dstFlags = dstVkAddressFlags,
+      };
+      const VkCopyDeviceMemoryInfoKHR copyInfo = {
+          .sType = VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_INFO_KHR,
+          .regionCount = 1,
+          .pRegions = &memoryCopy,
+      };
+      vkCmdCopyMemoryKHR(wrapper.cmdBuf_, &copyInfo);
+    } else {
+      const VkBufferCopy copy = {
+          .srcOffset = desc.offset_,
+          .dstOffset = dstOffset,
+          .size = chunkSize,
+      };
+      vkCmdCopyBuffer(wrapper.cmdBuf_, stagingBuffer->vkBuffer_, dstVkBuffer, 1, &copy);
+    }
     // one barrier covering the full destination range
     if (isLast) {
       const VkBufferMemoryBarrier2 barrier = {
