@@ -108,9 +108,9 @@ struct Mlp {
   MlpLayer layers[LVK_MAX_MLP_LAYERS] = {};
 };
 
-// an `MLPQ` blob (as `train_dfaoit.py` writes it), little-endian: uint32 `MLPQ`, inputs, layers, input zero point; per layer
-// uint32 outputs, activation, output zero point; then per layer the int8 weights (outputs x inputs), int32 biases, int32
-// multipliers, int8 shifts and, for a sigmoid, its int8 table. The layers point into `data`, which has to outlive `outMlp`
+// an `MLPQ` blob (as `train_dfaoit.py` and `ARM_004_NeuralClouds` write it), little-endian: uint32 `MLPQ`, inputs, layers, input
+// zero point; per layer uint32 outputs, activation, output zero point; then per layer the int8 weights (outputs x inputs), int32
+// biases, int32 multipliers, int8 shifts and, for a sigmoid, its int8 table. The layers point into `data`, which has to outlive `outMlp`
 [[nodiscard]] bool parseMlp(const void* data, size_t size, Mlp& outMlp);
 
 // SPIR-V of a TOSA integer graph (SPV_ARM_graph, TOSA.001000.1) over NHWC tensors [1, height, width, channels], written one
