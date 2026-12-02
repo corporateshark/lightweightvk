@@ -630,7 +630,13 @@ class VulkanStagingDevice final {
                    VkFormat format,
                    const void* data,
                    uint32_t bufferRowLength);
-  void imageData3D(VulkanImage& image, const VkOffset3D& offset, const VkExtent3D& extent, VkFormat format, const void* data);
+  void imageData3D(VulkanImage& image,
+                   const VkOffset3D& offset,
+                   const VkExtent3D& extent,
+                   uint32_t baseMipLevel,
+                   uint32_t numMipLevels,
+                   VkFormat format,
+                   const void* data);
   void getImageData(VulkanImage& image,
                     const VkOffset3D& offset,
                     const VkExtent3D& extent,

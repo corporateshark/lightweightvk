@@ -1494,7 +1494,8 @@ class IContext {
 #pragma endregion
 
 #pragma region Texture functions
-  // `data` contains mip-levels and layers as in https://registry.khronos.org/KTX/specs/1.0/ktxspec.v1.html
+  // `data` is laid out as in https://registry.khronos.org/KTX/specs/1.0/ktxspec.v1.html without `imageSize` and padding;
+  // `bufferRowLength` overrides the row length in texels (2D only, one mip-level and one layer)
   virtual Result upload(TextureHandle handle, const TextureRangeDesc& range, const void* data, uint32_t bufferRowLength = 0) = 0;
   virtual Result download(TextureHandle handle, const TextureRangeDesc& range, void* outData) = 0;
   [[nodiscard]] virtual Dimensions getDimensions(TextureHandle handle) const = 0;
