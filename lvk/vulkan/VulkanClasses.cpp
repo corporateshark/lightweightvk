@@ -3126,12 +3126,12 @@ void lvk::CommandBuffer::cmdBindRenderPipeline(lvk::RenderPipelineHandle handle)
     vkCmdBindPipeline(wrapper_->cmdBuf_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     ctx_->bindDefaultDescriptorSets(wrapper_->cmdBuf_, VK_PIPELINE_BIND_POINT_GRAPHICS, rps->pipelineLayout_);
     if (inputAttachments_.count) {
-      vkCmdPushDescriptorSetKHR(wrapper_->cmdBuf_,
-                                VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                rps->pipelineLayout_,
-                                kDescriptorSet_InputAttachments,
-                                inputAttachments_.count,
-                                inputAttachments_.writes);
+      vkCmdPushDescriptorSet(wrapper_->cmdBuf_,
+                             VK_PIPELINE_BIND_POINT_GRAPHICS,
+                             rps->pipelineLayout_,
+                             kDescriptorSet_InputAttachments,
+                             inputAttachments_.count,
+                             inputAttachments_.writes);
     }
   }
 }
@@ -3213,8 +3213,7 @@ void lvk::CommandBuffer::cmdBindIndexBuffer(BufferHandle indexBuffer, IndexForma
   LVK_ASSERT_MSG(buf || bufferOffset == 0, "An empty index buffer requires a zero `bufferOffset`");
 
   const VkIndexType type = indexFormatToVkIndexType(indexFormat);
-  // TODO: remove KHR to update to Vulkan 1.4
-  vkCmdBindIndexBuffer2KHR(wrapper_->cmdBuf_, buf ? buf->vkBuffer_ : VK_NULL_HANDLE, bufferOffset, bufferSize, type);
+  vkCmdBindIndexBuffer2(wrapper_->cmdBuf_, buf ? buf->vkBuffer_ : VK_NULL_HANDLE, bufferOffset, bufferSize, type);
 }
 
 void lvk::CommandBuffer::cmdPushConstants(const void* data, size_t size, size_t offset) {
@@ -9196,6 +9195,10 @@ lvk::Result lvk::VulkanContext::initContext(const HWDeviceDesc& desc) {
     vkTransitionImageLayout = vkTransitionImageLayoutEXT;
   if (!vkCopyMemoryToImage)
     vkCopyMemoryToImage = vkCopyMemoryToImageEXT;
+  if (!vkCmdPushDescriptorSet)
+    vkCmdPushDescriptorSet = vkCmdPushDescriptorSetKHR;
+  if (!vkCmdBindIndexBuffer2)
+    vkCmdBindIndexBuffer2 = vkCmdBindIndexBuffer2KHR;
   if (!vkReleaseSwapchainImagesKHR)
     vkReleaseSwapchainImagesKHR = vkReleaseSwapchainImagesEXT;
 
