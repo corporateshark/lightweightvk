@@ -4404,7 +4404,7 @@ void lvk::VulkanStagingDevice::imageData2D(VulkanImage& image,
           layoutAfterUpload,
           VkImageSubresourceRange{imageAspect, currentMipLevel, 1, currentLayer, 1});
 
-      offset += lvk::getTextureBytesPerLayer(imageRegion.extent.width, imageRegion.extent.height, texFormat, currentMipLevel);
+      offset += lvk::getTextureBytesPerLayer(imageRegion.extent.width, imageRegion.extent.height, texFormat, mipLevel);
     }
   }
 
