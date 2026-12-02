@@ -21,9 +21,9 @@ Discord: https://discord.com/invite/bEyHyKCrvq
  * Vulkan 1.3 (Windows, Linux, MacOS, Android)
    * mandatory **VK_KHR_dynamic_rendering_local_read**
    * mandatory **VK_KHR_maintenance5**
+   * mandatory **VK_KHR_maintenance6**
    * mandatory **VK_KHR_push_descriptor**
    * mandatory **VK_EXT_surface_maintenance1**
-   * optional **VK_KHR_maintenance6**
    * optional **VK_KHR_acceleration_structure**
    * optional **VK_KHR_ray_tracing_pipeline**
    * optional **VK_KHR_ray_query**

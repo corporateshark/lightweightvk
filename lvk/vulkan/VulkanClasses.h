@@ -1068,7 +1068,6 @@ class VulkanContext final : public IContext {
   bool has_KHR_cooperative_matrix_ = false;
   bool has_KHR_shared_presentable_image_ = false;
   bool has_KHR_present_mode_fifo_latest_ready_ = false;
-  bool has_KHR_maintenance6_ = false; // promoted to Vulkan 1.4
   bool has_KHR_fragment_shading_rate_ = false;
   bool has_EXT_fragment_density_map_ = false;
   bool has_EXT_fragment_density_map2_ = false;

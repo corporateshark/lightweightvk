@@ -958,8 +958,6 @@ struct VulkanContextImpl final {
   };
   YcbcrConversionData ycbcrConversionData_[256]; // indexed by lvk::Format
   uint32_t numYcbcrSamplers_ = 0;
-  // max of all used values of VkSamplerYcbcrConversionImageFormatProperties::combinedImageSamplerDescriptorCount
-  uint32_t maxCombinedImageSamplerDescriptorCount_ = 1;
   // Adreno 840: texture pool index of the active YUV texture for the single non-array descriptor slot
   uint32_t workaround_activeYuvTextureIndex_ = UINT32_MAX;
 
@@ -3212,7 +3210,6 @@ void lvk::CommandBuffer::cmdBindIndexBuffer(BufferHandle indexBuffer, IndexForma
   lvk::VulkanBuffer* buf = ctx_->buffersPool_.get(indexBuffer);
 
   LVK_ASSERT(!buf || buf->vkUsageFlags_ & VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-  LVK_ASSERT_MSG(buf || ctx_->has_KHR_maintenance6_, "An empty index buffer requires `.maintenance6`");
   LVK_ASSERT_MSG(buf || bufferOffset == 0, "An empty index buffer requires a zero `bufferOffset`");
 
   const VkIndexType type = indexFormatToVkIndexType(indexFormat);
@@ -6181,10 +6178,6 @@ const VkSamplerYcbcrConversionInfo* lvk::VulkanContext::getOrCreateYcbcrConversi
 
   LVK_ASSERT(samplerYcbcrConversionImageFormatProps.combinedImageSamplerDescriptorCount <= 3);
 
-  // update maximum
-  pimpl_->maxCombinedImageSamplerDescriptorCount_ =
-      std::max(pimpl_->maxCombinedImageSamplerDescriptorCount_, samplerYcbcrConversionImageFormatProps.combinedImageSamplerDescriptorCount);
-
   const VkSamplerCreateInfo cinfo = samplerStateDescToVkSamplerCreateInfo({}, getVkPhysicalDeviceProperties().limits);
 
   pimpl_->ycbcrConversionData_[format].info = info;
@@ -8543,21 +8536,12 @@ lvk::Result lvk::VulkanContext::initContext(const HWDeviceDesc& desc) {
   if (config_.vulkanVersion >= VulkanVersion_1_4) {
     addNextPhysicalDeviceProperties(&vkPhysicalDeviceVulkan14Properties_);
     vkFeatures13_.pNext = &vkFeatures14_;
-  } else if (hasExtension(VK_KHR_MAINTENANCE_6_EXTENSION_NAME, allDeviceExtensions)) {
+  } else {
     addNextPhysicalDeviceProperties(&vkMaintenance6Properties_);
   }
 
   vkGetPhysicalDeviceFeatures2(vkPhysicalDevice_, &vkFeatures10_);
   vkGetPhysicalDeviceProperties2(vkPhysicalDevice_, &vkPhysicalDeviceProperties2_);
-
-  // VK_KHR_maintenance6 (promoted to Vulkan 1.4) reports the device-wide maximum number of descriptors a single combined image
-  // sampler may consume (multi-planar YCbCr formats). Initialize it here so the bindless descriptor pool is sized correctly upfront,
-  // instead of relying solely on the per-format value queried lazily in getOrCreateYcbcrConversionInfo()
-  if (config_.vulkanVersion >= VulkanVersion_1_4) {
-    pimpl_->maxCombinedImageSamplerDescriptorCount_ = vkPhysicalDeviceVulkan14Properties_.maxCombinedImageSamplerDescriptorCount;
-  } else if (hasExtension(VK_KHR_MAINTENANCE_6_EXTENSION_NAME, allDeviceExtensions)) {
-    pimpl_->maxCombinedImageSamplerDescriptorCount_ = vkMaintenance6Properties_.maxCombinedImageSamplerDescriptorCount;
-  }
 
   const uint32_t apiVersion = vkPhysicalDeviceProperties2_.properties.apiVersion;
 
@@ -8903,14 +8887,13 @@ lvk::Result lvk::VulkanContext::initContext(const HWDeviceDesc& desc) {
   if (config_.vulkanVersion < VulkanVersion_1_4) {
     addExtension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, nullptr);
     addExtension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, &maintenance5Features);
+    addExtension(VK_KHR_MAINTENANCE_6_EXTENSION_NAME, &maintenance6Features);
     addExtension(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME, &dynamicRenderingLocalReadFeatures);
-    addOptionalExtension(VK_KHR_MAINTENANCE_6_EXTENSION_NAME, has_KHR_maintenance6_, &maintenance6Features);
     if (!addOptionalExtension(VK_KHR_INDEX_TYPE_UINT8_EXTENSION_NAME, has_8BitIndices_, &indexTypeUint8Features)) {
       addOptionalExtension(VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME, has_8BitIndices_, &indexTypeUint8Features);
     }
     addOptionalExtension(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME, has_EXT_host_image_copy_, &hostImageCopyFeatures);
   } else {
-    has_KHR_maintenance6_ = vkFeatures14_.maintenance6 == VK_TRUE; // promoted to core in Vulkan 1.4
     has_EXT_host_image_copy_ = vkFeatures14_.hostImageCopy == VK_TRUE; // promoted to core in Vulkan 1.4
   }
 #if defined(LVK_WITH_TRACY)
@@ -9545,9 +9528,13 @@ lvk::Result lvk::VulkanContext::growDescriptorPool(VulkanContext::DescriptorSet&
     };
     uint32_t numPoolSizes = 3;
     if (!immutableSamplers.empty()) {
+      // a combined image sampler of a multi-planar YCbCr format may consume several descriptors
+      const uint32_t maxCombinedImageSamplerDescriptorCount = config_.vulkanVersion >= VulkanVersion_1_4
+                                                                  ? vkPhysicalDeviceVulkan14Properties_.maxCombinedImageSamplerDescriptorCount
+                                                                  : vkMaintenance6Properties_.maxCombinedImageSamplerDescriptorCount;
       poolSizes[numPoolSizes++] = VkDescriptorPoolSize{
           VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-          pimpl_->maxCombinedImageSamplerDescriptorCount_ * (workaround_noYcbcrSamplerArray_ ? 1u : maxTextures),
+          maxCombinedImageSamplerDescriptorCount * (workaround_noYcbcrSamplerArray_ ? 1u : maxTextures),
       };
     }
     if (has_KHR_acceleration_structure_) {
