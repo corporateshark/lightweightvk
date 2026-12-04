@@ -270,7 +270,7 @@
     "source": {
         "type": "git",
         "url": "https://github.com/shader-slang/slang",
-        "revision": "v2026.23",
+        "revision": "v2026.23.1",
         "recursive": true
     }
 },
