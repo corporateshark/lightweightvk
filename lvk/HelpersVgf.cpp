@@ -213,7 +213,11 @@ bool VgfModel::load(const void* data, size_t size) {
   }
 
   size_t constantsBytes = 0;
-  for (const uint32_t constIdx : sequence->getSegmentConstantIndexes(segment)) {
+  const GraphConstantBindingArrayHandle bindings = sequence->getSegmentConstantBindingsHandle(segment);
+  for (uint32_t i = 0; i != sequence->getGraphConstantBindingsSize(bindings); i++) {
+    // the SPIR-V graph constant ID can differ from the index of its data in the constant section
+    const GraphConstantBinding binding = sequence->getGraphConstantBinding(bindings, i);
+    const uint32_t constIdx = binding.constantIndex;
     if (constIdx >= constants->size()) {
       LLOGW("VGF: constant %u is outside the constant section (%zu)\n", constIdx, constants->size());
       return fail("a constant is outside the constant section");
@@ -234,7 +238,7 @@ bool VgfModel::load(const void* data, size_t size) {
       return fail("a constant is shorter than its shape");
     }
     DataGraphConstant c = {
-        .id = constIdx,
+        .id = binding.graphConstantId,
         .format = info.format,
         .rank = info.rank,
         .data = constantData.data(),
