@@ -390,15 +390,17 @@ if(LVK_WITH_ML_EMULATION_LAYER AND NOT ANDROID)
     list(FILTER LVK_ML_EMULATION_LAYER_ANDROID_CMAKE_ARGS EXCLUDE REGEX "^-DCMAKE_INSTALL_PREFIX=")
     foreach(abi ${LVK_ANDROID_ABI})
       set(libs "${LVK_ANDROID_JNI_LIBS}/${abi}")
+      # the layer unsets the cached ANDROID_ABI; a toolchain file keeps it across reconfigures
+      set(toolchain "${LVK_ML_EMULATION_LAYER_ANDROID_PREFIX}/toolchain-${abi}.cmake")
+      file(CONFIGURE OUTPUT "${toolchain}" CONTENT
+           "set(ANDROID_ABI ${abi})\nset(ANDROID_PLATFORM android-33)\ninclude(\"${LVK_ANDROID_NDK}/build/cmake/android.toolchain.cmake\")\n")
       ExternalProject_Add(MLEmulationLayerAndroid_${abi}
         SOURCE_DIR "${LVK_ML_SDK_DIR}/emulation-layer"
         BINARY_DIR "${LVK_ML_EMULATION_LAYER_ANDROID_PREFIX}/build/${abi}"
         CMAKE_GENERATOR Ninja
         CMAKE_ARGS ${LVK_ML_EMULATION_LAYER_ANDROID_CMAKE_ARGS}
                    "-DCMAKE_MAKE_PROGRAM=${LVK_NINJA_EXECUTABLE}"
-                   "-DCMAKE_TOOLCHAIN_FILE=${LVK_ANDROID_NDK}/build/cmake/android.toolchain.cmake"
-                   "-DANDROID_ABI=${abi}"
-                   "-DANDROID_PLATFORM=android-33"
+                   "-DCMAKE_TOOLCHAIN_FILE=${toolchain}"
         BUILD_ALWAYS ON
         BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --parallel
         INSTALL_COMMAND ${CMAKE_COMMAND} -E make_directory "${libs}"
