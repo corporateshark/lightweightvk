@@ -128,6 +128,7 @@ class VulkanApp {
   std::vector<uint8_t> loadFile(const char* filePath) const;
 
   double getSimulatedTime() const;
+  void requestExit(); // leaves `run()` after the current frame, also in headless mode
 
   lvk::Format getDepthFormat() const;
   lvk::TextureHandle getDepthTexture() const;
@@ -208,6 +209,7 @@ class VulkanApp {
 #endif
 
   uint64_t frameCount_ = 0;
+  bool exitRequested_ = false;
   double simulatedTime_ = 0.0;
 
 #if LVK_WITH_OPENXR

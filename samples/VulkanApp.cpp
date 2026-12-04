@@ -640,7 +640,7 @@ lvk::TextureHandle VulkanApp::getDepthTexture() const {
 void VulkanApp::run(DrawFrameFunc drawFrame) {
 #if LVK_WITH_OPENXR
   if (cfg_.enableOpenXR) {
-    while (!xrShouldQuit_) {
+    while (!xrShouldQuit_ && !exitRequested_) {
       pollXrEvents();
       if (xrShouldQuit_)
         break;
@@ -707,7 +707,7 @@ void VulkanApp::run(DrawFrameFunc drawFrame) {
 #elif LVK_WITH_GLFW
   const float kTimeQuantum = 0.02f;
   double accTime = 0;
-  while (cfg_.contextConfig.enableHeadlessSurface || !glfwWindowShouldClose(window_)) {
+  while (!exitRequested_ && (cfg_.contextConfig.enableHeadlessSurface || !glfwWindowShouldClose(window_))) {
     const double newTimeStamp = glfwGetTime();
     const float deltaSeconds = cfg_.screenshotFrameNumber ? kTimeQuantum : static_cast<float>(newTimeStamp - timeStamp);
     timeStamp = newTimeStamp;
@@ -779,7 +779,7 @@ void VulkanApp::run(DrawFrameFunc drawFrame) {
 
   const float kTimeQuantum = 0.02f;
   double accTime = 0;
-  while (cfg_.contextConfig.enableHeadlessSurface || running) {
+  while (!exitRequested_ && (cfg_.contextConfig.enableHeadlessSurface || running)) {
     const double newTimeStamp = glfwGetTime();
     const float deltaSeconds = cfg_.screenshotFrameNumber ? kTimeQuantum : static_cast<float>(newTimeStamp - timeStamp);
     timeStamp = newTimeStamp;
@@ -943,6 +943,14 @@ void VulkanApp::run(DrawFrameFunc drawFrame) {
 
 double VulkanApp::getSimulatedTime() const {
   return simulatedTime_;
+}
+
+void VulkanApp::requestExit() {
+#if defined(ANDROID)
+  // `run()` keeps going until the activity is destroyed
+  ANativeActivity_finish(androidApp_->activity);
+#endif
+  exitRequested_ = true;
 }
 
 void VulkanApp::drawFPS() {
