@@ -3596,6 +3596,48 @@ void lvk::CommandBuffer::cmdTraceRays(uint32_t width, uint32_t height, uint32_t 
       wrapper_->cmdBuf_, &rtps->sbtEntryRayGen, &rtps->sbtEntryMiss, &rtps->sbtEntryHit, &rtps->sbtEntryCallable, width, height, depth);
 }
 
+void lvk::CommandBuffer::cmdTraceRaysIndirect(BufferHandle indirectBuffer, size_t indirectBufferOffset, const Dependencies& deps) {
+  LVK_PROFILER_FUNCTION();
+  LVK_PROFILER_GPU_ZONE("cmdTraceRaysIndirect()", ctx_, wrapper_->cmdBuf_, LVK_PROFILER_COLOR_CMD_RTX);
+
+  lvk::RayTracingPipelineState* rtps = ctx_->rayTracingPipelinesPool_.get(currentPipelineRayTracing_);
+
+  if (!LVK_VERIFY(rtps)) {
+    return;
+  }
+
+  LVK_ASSERT(!isRendering_);
+
+  addCrossQueueDependencies(deps);
+  cmdTransitionToShaderReadOnly(deps.sampledImages, Stage_RayGen);
+  cmdTransitionToGeneral(deps.storageImages, Stage_RayGen);
+
+  for (size_t i = 0; i != deps.buffers.size(); i++) {
+    bufferBarrier(
+        deps.buffers[i], pipelineStageFlagsToVkPipelineStageFlags2(deps.buffersSrcStages), VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR);
+  }
+  tensorBarriers(deps.tensors,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_DATA_GRAPH_BIT_ARM,
+                 VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR);
+
+  const lvk::VulkanBuffer* indBuf = ctx_->buffersPool_.get(indirectBuffer);
+
+  LVK_ASSERT(indBuf);
+  LVK_ASSERT(indBuf->vkUsageFlags_ & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+  LVK_ASSERT(indirectBufferOffset % sizeof(uint32_t) == 0);
+
+  bufferBarrier(
+      indirectBuffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
+
+  LVK_ASSERT(indBuf->vkDeviceAddress_);
+  vkCmdTraceRaysIndirectKHR(wrapper_->cmdBuf_,
+                            &rtps->sbtEntryRayGen,
+                            &rtps->sbtEntryMiss,
+                            &rtps->sbtEntryHit,
+                            &rtps->sbtEntryCallable,
+                            indBuf->vkDeviceAddress_ + indirectBufferOffset);
+}
+
 void lvk::CommandBuffer::cmdSetBlendColor(const float color[4]) {
   vkCmdSetBlendConstants(wrapper_->cmdBuf_, color);
 }
