@@ -42,10 +42,12 @@
    BISTRO_GLSL                 // GLSL: `GPUMaterial` as `Material`, and `unpackOctahedral16()` for `VertexData::normal`
    FULLSCREEN_TRIANGLE_GLSL    // GLSL: `fullscreenTriangle()` turned by the swapchain pre-rotation `getClipRotation()`
    vec2 getClipRotation(lvk::IContext* ctx)
-   lvk::Holder<lvk::TensorHandle> createTensorWithBuffer(...)
-   CooperativeMatrixShape getCooperativeMatrixShape(...)
-                               // a VK_KHR_cooperative_matrix tile shape, for the networks where VK_ARM_data_graph is missing
-   class TosaGraphBuilder      // SPIR-V of a TOSA integer graph: CONV2D, RESCALE, TABLE, ADD
+   TOSA_RESCALE_GLSL           // GLSL: `rescale()`, the TOSA RESCALE of the int8 networks bit for bit
+   std::string buildMlpCooperative(...)
+                               // an `lvk::Mlp` as int8 VK_KHR_cooperative_matrix tiles, for where VK_ARM_data_graph is missing
+
+ The neural helpers themselves (`createTensorWithBuffer()`, `getCooperativeMatrixShape()`, `parseMlp()`, `TosaGraphBuilder`,
+ `createDataGraphPipelineFromMlp()`) are in `lvk/HelpersVgf.h`.
    struct GPUStageTimer        // GPU time per stage, measured every 2nd frame and read back a few frames later; its
                                // history in a "GPU time" window with a sparkline per stage (drawWindow())
    SceneAccelStructs createSceneAccelStructs(...)
@@ -82,6 +84,7 @@
 #include <stb/stb_image_resize2.h>
 
 #include <ldrutils/lutils/ScopeExit.h>
+#include <lvk/HelpersVgf.h>
 #include <lvk/LVK.h>
 #include <lvk/vulkan/VulkanUtils.h>
 
@@ -837,317 +840,110 @@ vec2 getClipRotation(lvk::IContext* ctx) {
   return vec2(c, s);
 }
 
-// a tensor aliasing a new storage buffer of its size, which shaders reach through the buffer's device address
-lvk::Holder<lvk::TensorHandle> createTensorWithBuffer(lvk::IContext* ctx,
-                                                      const lvk::TensorDesc& desc,
-                                                      lvk::Holder<lvk::BufferHandle>& outBuffer,
-                                                      const char* debugName,
-                                                      lvk::Result* outResult) {
-  outBuffer = ctx->createBuffer({
-      .usage = lvk::BufferUsageBits_Storage,
-      .storage = lvk::StorageType_Device,
-      .size = ctx->getTensorBufferSize(desc),
-      .debugName = debugName,
-  });
-  return ctx->createTensorBufferAliasing(outBuffer, 0, desc, debugName, outResult);
+// GLSL: TOSA RESCALE with scale32 and single rounding, (value * multiplier + 2^(shift - 1)) >> shift in 64 bits, saturated to
+// int8, bit for bit what a data graph computes
+#define TOSA_RESCALE_GLSL \
+  R"(
+int rescale(int value, int multiplier, int shift, int zeroPoint) {
+  int hi;
+  int lo;
+  imulExtended(value, multiplier, hi, lo);
+  uint carry;
+  const uint low = uaddCarry(uint(lo), shift <= 32 ? 1u << (shift - 1) : 0u, carry);
+  const int high = hi + int(carry) + (shift > 32 ? 1 << (shift - 33) : 0);
+  int result;
+  if (shift >= 32) {
+    result = high >> (shift - 32);
+  } else {
+    const int top = high >> shift;
+    const int bottom = int((low >> shift) | (uint(high) << (32 - shift)));
+    result = top == (bottom >> 31) ? bottom : (high < 0 ? -1024 : 1024);
+  }
+  return clamp(clamp(result, -1024, 1024) + zeroPoint, -128, 127);
 }
+)"
 
-// an M x N x K shape of subgroup-scope cooperative matrices computing A * B + C with these component types; all 0 without one
-struct CooperativeMatrixShape {
-  uint32_t m = 0;
-  uint32_t n = 0;
-  uint32_t k = 0;
-  uint32_t minSubgroupSize = 0; // of the device, never smaller than m
-  uint32_t maxSharedMemorySize = 0; // of a compute workgroup on the device
-};
-
-// the networks fall back on VK_KHR_cooperative_matrix where VK_ARM_data_graph is missing; M is never larger than the smallest
-// subgroup, so that a subgroup's own invocations can fill the rows of a tile. Prefers the widest tile no wider than `maxN` (wider
-// ones waste shared memory on narrow layers), else a square one
-CooperativeMatrixShape getCooperativeMatrixShape(lvk::IContext* ctx,
-                                                 VkComponentTypeKHR typeA,
-                                                 VkComponentTypeKHR typeB,
-                                                 VkComponentTypeKHR typeC,
-                                                 uint32_t maxN = 0) {
-  if (!ctx->supportsCooperativeMatrix()) {
-    return {};
-  }
-  const VkPhysicalDevice physicalDevice = lvk::getVkPhysicalDevice(ctx);
-  VkPhysicalDeviceVulkan13Properties properties13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
-  VkPhysicalDeviceProperties2 properties2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &properties13};
-  vkGetPhysicalDeviceProperties2(physicalDevice, &properties2);
-  uint32_t count = 0;
-  vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(physicalDevice, &count, nullptr);
-  std::vector<VkCooperativeMatrixPropertiesKHR> properties(count, {.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
-  vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(physicalDevice, &count, properties.data());
-  CooperativeMatrixShape shape;
-  for (const VkCooperativeMatrixPropertiesKHR& p : properties) {
-    const bool isMatch = p.AType == typeA && p.BType == typeB && p.CType == typeC && p.ResultType == typeC &&
-                         p.scope == VK_SCOPE_SUBGROUP_KHR && !p.saturatingAccumulation && p.MSize <= properties13.minSubgroupSize;
-    const bool isNarrow = maxN && p.NSize <= maxN;
-    const bool wasNarrow = maxN && shape.n <= maxN;
-    const bool isSquareInstead = p.MSize == p.NSize && shape.m != shape.n;
-    const bool isBetter = !shape.m || (isNarrow && !wasNarrow) ||
-                          (isNarrow == wasNarrow && (isNarrow ? p.NSize > shape.n : isSquareInstead));
-    if (isMatch && isBetter) {
-      shape = {.m = p.MSize,
-               .n = p.NSize,
-               .k = p.KSize,
-               .minSubgroupSize = properties13.minSubgroupSize,
-               .maxSharedMemorySize = properties2.properties.limits.maxComputeSharedMemorySize};
+// an `lvk::Mlp` as int8 cooperative matrix tiles of `tile`, `numRows` rows of A per workgroup: per layer, B = the int8 weights as a
+// K x N row-major matrix padded to the tile size with zeros (so the shader never clears the padded columns of A), and the biases
+// (with the input zero point folded in, since sum((x - zp) * w) = sum(x * w) - zp * sum(w)), the multipliers and the shifts as
+// int32; then the 256 entries of the last layer's sigmoid table, if it has one. Returns the GLSL constants describing the layout
+// (`kRows`, `kTileM`/`N`/`K`, `kStrideA`/`C`, `kNumLayers`, `kPaddedInputs[]`, `kPaddedOutputs[]`, `kOutputs[]`,
+// `kOutputZeroPoints[]`, `kWeightsAt[]`, `kParamsAt[]`, `kMinSubgroupSize`, `kTableAt`, `kHasTable`), and the shared memory a
+// workgroup takes with it
+std::string buildMlpCooperative(const lvk::Mlp& mlp,
+                                const lvk::CooperativeMatrixShape& tile,
+                                uint32_t numRows,
+                                std::vector<int8_t>& outWeights,
+                                std::vector<int32_t>& outParams,
+                                uint32_t& outSharedMemory) {
+  auto roundUp = [](uint32_t value, uint32_t multiple) { return (value + multiple - 1) / multiple * multiple; };
+  auto list = [](const std::vector<int32_t>& values, const char* type) {
+    std::string text = std::string(type) + "[](";
+    for (size_t i = 0; i != values.size(); i++) {
+      text += (i ? ", " : "") + std::to_string(values[i]);
     }
-  }
-  return shape;
-}
-
-// SPIR-V of a TOSA integer graph (SPV_ARM_graph, TOSA.001000.1) over NHWC tensors [1, height, width, channels], written one
-// operator at a time from the int8 graph input: an int8 1x1 CONV2D into int32 (the weights and biases of the i-th one are the
-// graph constants 2i and 2i + 1), a per-channel RESCALE between int8 and int32, a TABLE of 256 int8 entries, an int32 ADD.
-// Every call returns the id of its result, and `build()` writes the module whose output is the given value
-class TosaGraphBuilder final {
- public:
-  TosaGraphBuilder(uint32_t width, uint32_t height, uint32_t numInputs) : width_(width), height_(height) {
-    tosa_ = nextId_++;
-    int8_ = declare(SpvOpTypeInt, 0, {8, 0});
-    int32_ = declare(SpvOpTypeInt, 0, {32, 0});
-    input_ = newValue(int8_, numInputs);
-  }
-
-  uint32_t input() const {
-    return input_;
-  }
-  uint32_t conv2d(uint32_t value, uint32_t numOutputs, int32_t inputZeroPoint) {
-    const uint32_t numInputs = values_[value].y;
-    const uint32_t zero = constUint(0);
-    const uint32_t one = constUint(1);
-    const uint32_t stride = constTensor(int32_, {one, one});
-    const uint32_t weights = declare(SpvOpGraphConstantARM, typeTensor(int8_, {numOutputs, 1, 1, numInputs}), {constantId_++});
-    const uint32_t biases = declare(SpvOpGraphConstantARM, typeTensor(int32_, {numOutputs}), {constantId_++});
-    const uint32_t accumulatorInt32 = one;
-    return op(int32_,
-              numOutputs,
-              TOSA_CONV2D,
-              {constTensor(int32_, {zero, zero, zero, zero}),
-               stride,
-               stride,
-               accumulatorInt32,
-               constBool(false),
-               value,
-               weights,
-               biases,
-               zeroPoint(int8_, inputZeroPoint),
-               zeroPoint(int8_, 0)});
-  }
-  uint32_t rescale(uint32_t value, bool isInt32Output, const int32_t* multipliers, const int8_t* shifts, int32_t outputZeroPoint) {
-    const uint32_t channels = values_[value].y;
-    const uint32_t element = isInt32Output ? int32_ : int8_;
-    std::vector<uint32_t> multiplierIds;
-    std::vector<uint32_t> shiftIds;
-    for (uint32_t i = 0; i != channels; i++) {
-      multiplierIds.push_back(constUint((uint32_t)multipliers[i]));
-      shiftIds.push_back(constInt8(shifts[i]));
-    }
-    const uint32_t roundingSingle = constUint(1);
-    return op(element,
-              channels,
-              TOSA_RESCALE,
-              {constBool(true),
-               roundingSingle,
-               constBool(true),
-               constBool(false),
-               constBool(false),
-               value,
-               constTensor(int32_, multiplierIds),
-               constTensor(int8_, shiftIds),
-               zeroPoint(values_[value].x, 0),
-               zeroPoint(element, outputZeroPoint)});
-  }
-  uint32_t table(uint32_t value, const int8_t* entries) {
-    std::vector<uint32_t> ids;
-    for (uint32_t i = 0; i != 256; i++) {
-      ids.push_back(constInt8(entries[i]));
-    }
-    return op(int8_, values_[value].y, TOSA_TABLE, {value, constTensor(int8_, ids)});
-  }
-  uint32_t add(uint32_t a, uint32_t b) {
-    return op(int32_, values_[a].y, TOSA_ADD, {a, b});
-  }
-
-  std::vector<uint32_t> build(uint32_t output) {
-    const uint32_t varInput = nextId_++;
-    const uint32_t varOutput = nextId_++;
-    const uint32_t zero = constUint(0);
-    const uint32_t typeInput = typeValue(input_);
-    const uint32_t typeOutput = typeValue(output);
-    const uint32_t pointerInput = declare(SpvOpTypePointer, 0, {SpvStorageClassUniformConstant, typeInput});
-    const uint32_t pointerOutput = declare(SpvOpTypePointer, 0, {SpvStorageClassUniformConstant, typeOutput});
-    const uint32_t typeGraph = declare(SpvOpTypeGraphARM, 0, {1, typeInput, typeOutput});
-    const uint32_t graph = nextId_++;
-
-    std::vector<uint32_t> spirv = {SpvMagicNumber, SpvVersion1_6, 0, 0, 0};
-    for (const uint32_t capability :
-         {SpvCapabilityShader, SpvCapabilityInt8, SpvCapabilityTensorsARM, SpvCapabilityGraphARM, SpvCapabilityVulkanMemoryModel}) {
-      emit(spirv, SpvOpCapability, {capability});
-    }
-    emit(spirv, SpvOpExtension, literalString("SPV_ARM_tensors"));
-    emit(spirv, SpvOpExtension, literalString("SPV_ARM_graph"));
-    std::vector<uint32_t> import = {tosa_};
-    for (const uint32_t w : literalString("TOSA.001000.1")) {
-      import.push_back(w);
-    }
-    emit(spirv, SpvOpExtInstImport, import);
-    emit(spirv, SpvOpMemoryModel, {SpvAddressingModelLogical, SpvMemoryModelVulkan});
-    emit(spirv, SpvOpDecorate, {varInput, SpvDecorationDescriptorSet, 0});
-    emit(spirv, SpvOpDecorate, {varInput, SpvDecorationBinding, 0});
-    emit(spirv, SpvOpDecorate, {varOutput, SpvDecorationDescriptorSet, 0});
-    emit(spirv, SpvOpDecorate, {varOutput, SpvDecorationBinding, 1});
-    spirv.insert(spirv.end(), declarations_.begin(), declarations_.end());
-    emit(spirv, SpvOpVariable, {pointerInput, varInput, SpvStorageClassUniformConstant});
-    emit(spirv, SpvOpVariable, {pointerOutput, varOutput, SpvStorageClassUniformConstant});
-    std::vector<uint32_t> entryPoint = {graph};
-    for (const uint32_t w : literalString("main")) {
-      entryPoint.push_back(w);
-    }
-    entryPoint.push_back(varInput);
-    entryPoint.push_back(varOutput);
-    emit(spirv, SpvOpGraphEntryPointARM, entryPoint);
-    emit(spirv, SpvOpGraphARM, {typeGraph, graph});
-    emit(spirv, SpvOpGraphInputARM, {typeInput, input_, zero});
-    spirv.insert(spirv.end(), body_.begin(), body_.end());
-    emit(spirv, SpvOpGraphSetOutputARM, {output, zero});
-    emit(spirv, SpvOpGraphEndARM, {});
-    spirv[3] = nextId_;
-    return spirv;
-  }
-
- private:
-  // the SPIR-V (spirv.core.grammar.json) and TOSA.001000.1 numbers the graph uses
-  enum : uint32_t {
-    SpvMagicNumber = 0x07230203,
-    SpvVersion1_6 = 0x00010600,
-    SpvOpExtension = 10,
-    SpvOpExtInstImport = 11,
-    SpvOpExtInst = 12,
-    SpvOpMemoryModel = 14,
-    SpvOpCapability = 17,
-    SpvOpTypeBool = 20,
-    SpvOpTypeInt = 21,
-    SpvOpTypeArray = 28,
-    SpvOpTypePointer = 32,
-    SpvOpConstantTrue = 41,
-    SpvOpConstantFalse = 42,
-    SpvOpConstant = 43,
-    SpvOpConstantComposite = 44,
-    SpvOpVariable = 59,
-    SpvOpDecorate = 71,
-    SpvOpTypeTensorARM = 4163,
-    SpvOpGraphConstantARM = 4181,
-    SpvOpGraphEntryPointARM = 4182,
-    SpvOpGraphARM = 4183,
-    SpvOpGraphInputARM = 4184,
-    SpvOpGraphSetOutputARM = 4185,
-    SpvOpGraphEndARM = 4186,
-    SpvOpTypeGraphARM = 4190,
-    SpvCapabilityShader = 1,
-    SpvCapabilityInt8 = 39,
-    SpvCapabilityTensorsARM = 4174,
-    SpvCapabilityGraphARM = 4191,
-    SpvCapabilityVulkanMemoryModel = 5345,
-    SpvAddressingModelLogical = 0,
-    SpvMemoryModelVulkan = 3,
-    SpvStorageClassUniformConstant = 0,
-    SpvDecorationBinding = 33,
-    SpvDecorationDescriptorSet = 34,
-    TOSA_CONV2D = 2,
-    TOSA_ADD = 14,
-    TOSA_TABLE = 30,
-    TOSA_RESCALE = 65,
+    return text + ")";
   };
-
-  static void emit(std::vector<uint32_t>& out, uint32_t opcode, const std::vector<uint32_t>& operands) {
-    out.push_back(uint32_t(operands.size() + 1) << 16 | opcode);
-    out.insert(out.end(), operands.begin(), operands.end());
-  }
-  static std::vector<uint32_t> literalString(const char* str) {
-    std::vector<uint32_t> words(strlen(str) / 4 + 1, 0u);
-    memcpy(words.data(), str, strlen(str));
-    return words;
-  }
-  // types and constants are declared once: a type must be unique, and the graph repeats its zero points and shapes
-  uint32_t declare(uint32_t opcode, uint32_t resultType, const std::vector<uint32_t>& operands) {
-    std::vector<uint32_t> key = {opcode, resultType};
-    key.insert(key.end(), operands.begin(), operands.end());
-    const std::string keyBytes((const char*)key.data(), key.size() * sizeof(uint32_t));
-    const std::unordered_map<std::string, uint32_t>::const_iterator it = declared_.find(keyBytes);
-    if (it != declared_.end()) {
-      return it->second;
+  std::vector<int32_t> paddedInputs;
+  std::vector<int32_t> paddedOutputs;
+  std::vector<int32_t> outputs;
+  std::vector<int32_t> zeroPoints;
+  std::vector<int32_t> weightsAt;
+  std::vector<int32_t> paramsAt;
+  int32_t inputZeroPoint = mlp.inputZeroPoint;
+  uint32_t strideA = 0;
+  uint32_t strideC = 0;
+  outWeights.clear();
+  outParams.clear();
+  for (uint32_t l = 0; l != mlp.numLayers; l++) {
+    const lvk::MlpLayer& layer = mlp.layers[l];
+    const uint32_t k = roundUp(layer.numInputs, tile.k);
+    const uint32_t n = roundUp(layer.numOutputs, tile.n);
+    paddedInputs.push_back((int32_t)k);
+    paddedOutputs.push_back((int32_t)n);
+    outputs.push_back((int32_t)layer.numOutputs);
+    zeroPoints.push_back(layer.outputZeroPoint);
+    // every matrix starts 16-byte aligned
+    outWeights.resize(roundUp((uint32_t)outWeights.size(), 16), 0);
+    weightsAt.push_back((int32_t)outWeights.size());
+    outWeights.resize(outWeights.size() + size_t(k) * n, 0);
+    int8_t* b = outWeights.data() + weightsAt.back();
+    paramsAt.push_back((int32_t)outParams.size());
+    outParams.resize(outParams.size() + 3 * size_t(n), 0);
+    int32_t* params = outParams.data() + paramsAt.back();
+    for (uint32_t o = 0; o != layer.numOutputs; o++) {
+      int32_t sum = 0;
+      for (uint32_t i = 0; i != layer.numInputs; i++) {
+        const int8_t weight = layer.weights[size_t(o) * layer.numInputs + i];
+        b[size_t(i) * n + o] = weight;
+        sum += weight;
+      }
+      params[o] = layer.biases[o] - inputZeroPoint * sum;
+      params[n + o] = layer.multipliers[o];
+      params[2 * n + o] = layer.shifts[o];
     }
-    const uint32_t id = nextId_++;
-    std::vector<uint32_t> words;
-    if (resultType) {
-      words.push_back(resultType);
-    }
-    words.push_back(id);
-    words.insert(words.end(), operands.begin(), operands.end());
-    emit(declarations_, opcode, words);
-    declared_[keyBytes] = id;
-    return id;
+    inputZeroPoint = layer.outputZeroPoint;
+    strideA = std::max(strideA, k);
+    strideC = std::max(strideC, n);
   }
-  uint32_t constUint(uint32_t v) {
-    return declare(SpvOpConstant, int32_, {v});
+  const lvk::MlpLayer& last = mlp.layers[mlp.numLayers - 1];
+  const uint32_t tableAt = (uint32_t)outParams.size();
+  for (uint32_t i = 0; last.table && i != lvk::LVK_MLP_TABLE_SIZE; i++) {
+    outParams.push_back(last.table[i]);
   }
-  uint32_t constInt8(int32_t v) {
-    return declare(SpvOpConstant, int8_, {uint32_t(uint8_t(v))});
-  }
-  uint32_t constBool(bool v) {
-    return declare(v ? SpvOpConstantTrue : SpvOpConstantFalse, declare(SpvOpTypeBool, 0, {}), {});
-  }
-  uint32_t typeTensor(uint32_t element, const std::vector<uint32_t>& dims) {
-    const uint32_t rank = constUint((uint32_t)dims.size());
-    std::vector<uint32_t> values;
-    for (const uint32_t d : dims) {
-      values.push_back(constUint(d));
-    }
-    const uint32_t shape = declare(SpvOpConstantComposite, declare(SpvOpTypeArray, 0, {int32_, rank}), values);
-    return declare(SpvOpTypeTensorARM, 0, {element, rank, shape});
-  }
-  uint32_t typeValue(uint32_t value) {
-    return typeTensor(values_[value].x, {1, height_, width_, values_[value].y});
-  }
-  uint32_t constTensor(uint32_t element, const std::vector<uint32_t>& values) {
-    return declare(SpvOpConstantComposite, typeTensor(element, {(uint32_t)values.size()}), values);
-  }
-  uint32_t zeroPoint(uint32_t element, int32_t v) {
-    return constTensor(element, {element == int32_ ? constUint((uint32_t)v) : constInt8(v)});
-  }
-  uint32_t newValue(uint32_t element, uint32_t channels) {
-    const uint32_t id = nextId_++;
-    values_.resize(nextId_);
-    values_[id] = glm::uvec2(element, channels);
-    return id;
-  }
-  uint32_t op(uint32_t element, uint32_t channels, uint32_t instruction, const std::vector<uint32_t>& operands) {
-    const uint32_t type = typeTensor(element, {1, height_, width_, channels});
-    const uint32_t id = newValue(element, channels);
-    std::vector<uint32_t> words = {type, id, tosa_, instruction};
-    words.insert(words.end(), operands.begin(), operands.end());
-    emit(body_, SpvOpExtInst, words);
-    return id;
-  }
-
-  uint32_t width_ = 0;
-  uint32_t height_ = 0;
-  uint32_t nextId_ = 1;
-  uint32_t tosa_ = 0;
-  uint32_t int8_ = 0;
-  uint32_t int32_ = 0;
-  uint32_t input_ = 0;
-  uint32_t constantId_ = 0;
-  std::vector<glm::uvec2> values_; // (element type, channels) of every value id
-  std::vector<uint32_t> declarations_;
-  std::vector<uint32_t> body_;
-  std::unordered_map<std::string, uint32_t> declared_;
-};
+  // a row of A holds the widest padded input (every layer's outputs are the next one's inputs), a row of C the widest padded
+  // output, both 16-byte aligned; a row of A per invocation, a tile of C per subgroup
+  outSharedMemory =
+      numRows * roundUp(strideA, 16) + numRows / tile.minSubgroupSize * tile.m * roundUp(strideC, 4) * uint32_t(sizeof(int32_t));
+  return "const uint kRows = " + std::to_string(numRows) + ";\nconst uint kTileM = " + std::to_string(tile.m) +
+         ";\nconst uint kTileN = " + std::to_string(tile.n) + ";\nconst uint kTileK = " + std::to_string(tile.k) +
+         ";\nconst uint kStrideA = " + std::to_string(roundUp(strideA, 16)) + ";\nconst uint kStrideC = " + std::to_string(roundUp(strideC, 4)) +
+         ";\nconst uint kNumLayers = " + std::to_string(mlp.numLayers) + ";\nconst uint kPaddedInputs[] = " + list(paddedInputs, "uint") +
+         ";\nconst uint kPaddedOutputs[] = " + list(paddedOutputs, "uint") + ";\nconst uint kOutputs[] = " + list(outputs, "uint") +
+         ";\nconst int kOutputZeroPoints[] = " + list(zeroPoints, "int") + ";\nconst uint kWeightsAt[] = " + list(weightsAt, "uint") +
+         ";\nconst uint kParamsAt[] = " + list(paramsAt, "uint") + ";\nconst uint kMinSubgroupSize = " + std::to_string(tile.minSubgroupSize) +
+         ";\nconst uint kTableAt = " + std::to_string(tableAt) + ";\nconst bool kHasTable = " + (last.table ? "true" : "false") + ";\n";
+}
 
 // GPU time per stage of a frame: stage `i` runs from timestamp `i - 1` to timestamp `i`, the frame from the first to the last;
 // every kFramesPerMeasurement-th frame writes its timestamps into the next of kFrameSlots sets, read back kFrameSlots - 1

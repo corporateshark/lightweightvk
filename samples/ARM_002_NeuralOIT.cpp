@@ -491,30 +491,12 @@ const char* kCodeDfaoitCooperativeCS = R"(
 layout (local_size_x = 256) in;
 layout (set = 0, binding = 2, rgba16f) uniform writeonly image2D kImagesRGBA16F[];
 
-const uint kRows = kDfaoitCooperativeRows;
 
 // a row of A per pixel, which ends up holding the outputs of the network too; C is one tile per subgroup
 shared int8_t sA[kRows * kStrideA];
 shared int sC[kRows / kMinSubgroupSize * kTileM * kStrideC];
 
-// TOSA RESCALE with scale32 and single rounding, (value * multiplier + 2^(shift - 1)) >> shift in 64 bits, saturated to int8
-int rescale(int value, int multiplier, int shift, int zeroPoint) {
-  int hi;
-  int lo;
-  imulExtended(value, multiplier, hi, lo);
-  uint carry;
-  const uint low = uaddCarry(uint(lo), shift <= 32 ? 1u << (shift - 1) : 0u, carry);
-  const int high = hi + int(carry) + (shift > 32 ? 1 << (shift - 33) : 0);
-  int result;
-  if (shift >= 32) {
-    result = high >> (shift - 32);
-  } else {
-    const int top = high >> shift;
-    const int bottom = int((low >> shift) | (uint(high) << (32 - shift)));
-    result = top == (bottom >> 31) ? bottom : (high < 0 ? -1024 : 1024);
-  }
-  return clamp(clamp(result, -1024, 1024) + zeroPoint, -128, 127);
-}
+)" TOSA_RESCALE_GLSL R"(
 
 // a hidden layer's output is the next layer's input; the last layer's, through the sigmoid table, is the network's
 void storeOutput(uint row, uint column, int q, bool last) {
@@ -771,178 +753,6 @@ struct PresentPushConstants {
   float gain;
 };
 
-// the integer network `train_dfaoit.py` writes (its docstring has the layout)
-struct MlpLayer {
-  uint32_t numInputs = 0;
-  uint32_t numOutputs = 0;
-  uint32_t activation = 0; // 1 ReLU, 2 sigmoid
-  int32_t outputZeroPoint = 0;
-  const int8_t* weights = nullptr; // OHWI, H = W = 1
-  const int32_t* biases = nullptr;
-  const int32_t* multipliers = nullptr;
-  const int8_t* shifts = nullptr;
-  const int8_t* table = nullptr; // 256 entries, a sigmoid only
-};
-
-struct Mlp {
-  uint32_t numInputs = 0;
-  int32_t inputZeroPoint = 0;
-  std::vector<MlpLayer> layers;
-};
-
-enum {
-  kMlpMagic = 0x51504C4D, // 'MLPQ'
-  kMlpTableSize = 256,
-  kActivationReLU = 1,
-  kActivationSigmoid = 2,
-};
-
-bool parseMlp(const std::vector<uint8_t>& blob, Mlp& out) {
-  if (blob.size() < 4 * sizeof(uint32_t)) {
-    return false;
-  }
-  const uint32_t* header = (const uint32_t*)blob.data();
-  const uint32_t numLayers = header[2];
-  const size_t headerWords = 4 + 3 * size_t(numLayers);
-  if (header[0] != kMlpMagic || !header[1] || !numLayers || blob.size() < headerWords * sizeof(uint32_t)) {
-    return false;
-  }
-  out = {.numInputs = header[1], .inputZeroPoint = (int32_t)header[3]};
-  const uint8_t* data = blob.data() + headerWords * sizeof(uint32_t);
-  const uint8_t* end = blob.data() + blob.size();
-  auto take = [&data, end](size_t bytes) -> const uint8_t* {
-    if (bytes > size_t(end - data)) {
-      return nullptr;
-    }
-    const uint8_t* start = data;
-    data += bytes;
-    return start;
-  };
-  uint32_t numInputs = out.numInputs;
-  for (uint32_t i = 0; i != numLayers; i++) {
-    const uint32_t* layerHeader = header + 4 + 3 * i;
-    const uint32_t numOutputs = layerHeader[0];
-    const uint32_t activation = layerHeader[1];
-    const bool isSigmoid = activation == kActivationSigmoid;
-    const MlpLayer layer = {
-        .numInputs = numInputs,
-        .numOutputs = numOutputs,
-        .activation = activation,
-        .outputZeroPoint = (int32_t)layerHeader[2],
-        .weights = (const int8_t*)take(size_t(numOutputs) * numInputs),
-        .biases = (const int32_t*)take(numOutputs * sizeof(int32_t)),
-        .multipliers = (const int32_t*)take(numOutputs * sizeof(int32_t)),
-        .shifts = (const int8_t*)take(numOutputs),
-        .table = isSigmoid ? (const int8_t*)take(kMlpTableSize) : nullptr,
-    };
-    const bool isValid = numOutputs && (activation == kActivationReLU || isSigmoid) && layer.weights && layer.biases && layer.multipliers &&
-                         layer.shifts && (!isSigmoid || layer.table);
-    if (!isValid) {
-      return false;
-    }
-    out.layers.push_back(layer);
-    numInputs = numOutputs;
-  }
-  return true;
-}
-
-// the TOSA integer graph of an `Mlp` over [1, height, width, channels]: per layer an int8 1x1 CONV2D into int32, a per-channel
-// RESCALE back to int8 and, for a sigmoid, a TABLE; a ReLU needs no operator because its output zero point of -128 saturates
-// the negatives
-std::vector<uint32_t> buildMlpGraph(const Mlp& mlp, uint32_t width, uint32_t height) {
-  TosaGraphBuilder graph(width, height, mlp.numInputs);
-  uint32_t value = graph.input();
-  int32_t zeroPoint = mlp.inputZeroPoint;
-  for (const MlpLayer& layer : mlp.layers) {
-    value = graph.rescale(graph.conv2d(value, layer.numOutputs, zeroPoint), false, layer.multipliers, layer.shifts, layer.outputZeroPoint);
-    zeroPoint = layer.outputZeroPoint;
-    if (layer.activation == kActivationSigmoid) {
-      value = graph.table(value, layer.table);
-    }
-  }
-  return graph.build(value);
-}
-
-// the same network for `kCodeDfaoitCooperativeCS`: per layer, B = the int8 weights as a K x N row-major matrix padded to the tile
-// size with zeros (so the shader never clears the padded columns of A), and the biases (with the input zero point folded in, since sum((x -
-// zp) * w) = sum(x * w) - zp * sum(w)), the multipliers and the shifts as int32; then the 256 entries of the sigmoid table. Returns the
-// GLSL constants describing the layout, and the shared memory a workgroup takes with it
-std::string buildMlpCooperative(const Mlp& mlp,
-                                const CooperativeMatrixShape& tile,
-                                std::vector<int8_t>& outWeights,
-                                std::vector<int32_t>& outParams,
-                                uint32_t& outSharedMemory) {
-  auto roundUp = [](uint32_t value, uint32_t multiple) { return (value + multiple - 1) / multiple * multiple; };
-  auto list = [](const std::vector<int32_t>& values, const char* type) {
-    std::string s = std::string(type) + "[](";
-    for (size_t i = 0; i != values.size(); i++) {
-      s += (i ? ", " : "") + std::to_string(values[i]);
-    }
-    return s + ")";
-  };
-  std::vector<int32_t> paddedInputs;
-  std::vector<int32_t> paddedOutputs;
-  std::vector<int32_t> outputs;
-  std::vector<int32_t> zeroPoints;
-  std::vector<int32_t> weightsAt;
-  std::vector<int32_t> paramsAt;
-  int32_t inputZeroPoint = mlp.inputZeroPoint;
-  uint32_t strideA = 0;
-  uint32_t strideC = 0;
-  outWeights.clear();
-  outParams.clear();
-  for (const MlpLayer& layer : mlp.layers) {
-    const uint32_t k = roundUp(layer.numInputs, tile.k);
-    const uint32_t n = roundUp(layer.numOutputs, tile.n);
-    paddedInputs.push_back((int32_t)k);
-    paddedOutputs.push_back((int32_t)n);
-    outputs.push_back((int32_t)layer.numOutputs);
-    zeroPoints.push_back(layer.outputZeroPoint);
-    // every matrix starts 16-byte aligned
-    outWeights.resize(roundUp((uint32_t)outWeights.size(), 16), 0);
-    weightsAt.push_back((int32_t)outWeights.size());
-    outWeights.resize(outWeights.size() + size_t(k) * n, 0);
-    int8_t* b = outWeights.data() + weightsAt.back();
-    paramsAt.push_back((int32_t)outParams.size());
-    outParams.resize(outParams.size() + 3 * size_t(n), 0);
-    int32_t* params = outParams.data() + paramsAt.back();
-    for (uint32_t o = 0; o != layer.numOutputs; o++) {
-      int32_t sum = 0;
-      for (uint32_t i = 0; i != layer.numInputs; i++) {
-        const int8_t w = layer.weights[size_t(o) * layer.numInputs + i];
-        b[size_t(i) * n + o] = w;
-        sum += w;
-      }
-      params[o] = layer.biases[o] - inputZeroPoint * sum;
-      params[n + o] = layer.multipliers[o];
-      params[2 * n + o] = layer.shifts[o];
-    }
-    inputZeroPoint = layer.outputZeroPoint;
-    strideA = std::max(strideA, k);
-    strideC = std::max(strideC, n);
-  }
-  const MlpLayer& last = mlp.layers.back();
-  const uint32_t tableAt = (uint32_t)outParams.size();
-  for (uint32_t i = 0; last.table && i != kMlpTableSize; i++) {
-    outParams.push_back(last.table[i]);
-  }
-  // a row of A holds the widest padded input (every layer's outputs are the next one's inputs), a row of C the widest padded
-  // output, both 16-byte aligned; a row of A per invocation, a tile of C per subgroup
-  outSharedMemory = kDfaoitCooperativeRows * roundUp(strideA, 16) +
-                    kDfaoitCooperativeRows / tile.minSubgroupSize * tile.m * roundUp(strideC, 4) * uint32_t(sizeof(int32_t));
-  return "const uint kDfaoitCooperativeRows = " + std::to_string(kDfaoitCooperativeRows) +
-         ";\nconst uint kTileM = " + std::to_string(tile.m) + ";\nconst uint kTileN = " + std::to_string(tile.n) +
-         ";\nconst uint kTileK = " + std::to_string(tile.k) + ";\nconst uint kStrideA = " + std::to_string(roundUp(strideA, 16)) +
-         ";\nconst uint kStrideC = " + std::to_string(roundUp(strideC, 4)) +
-         ";\nconst uint kNumLayers = " + std::to_string(mlp.layers.size()) +
-         ";\nconst uint kPaddedInputs[] = " + list(paddedInputs, "uint") +
-         ";\nconst uint kPaddedOutputs[] = " + list(paddedOutputs, "uint") + ";\nconst uint kOutputs[] = " + list(outputs, "uint") +
-         ";\nconst int kOutputZeroPoints[] = " + list(zeroPoints, "int") + ";\nconst uint kWeightsAt[] = " + list(weightsAt, "uint") +
-         ";\nconst uint kParamsAt[] = " + list(paramsAt, "uint") +
-         ";\nconst uint kMinSubgroupSize = " + std::to_string(tile.minSubgroupSize) +
-         ";\nconst uint kTableAt = " + std::to_string(tableAt) + ";\nconst bool kHasTable = " + (last.table ? "true" : "false") + ";\n";
-}
-
 VULKAN_APP_MAIN {
   const VulkanAppConfig cfg{
       // the size of the monitor unless `--width` and `--height` say otherwise
@@ -1047,7 +857,7 @@ VULKAN_APP_MAIN {
 
   const std::string modelFileName = app.folderContentRoot_ + "src/neural/dfaoit/dfaoit-16x16.bin";
 
-  Mlp mlp;
+  lvk::Mlp mlp;
   lvk::Holder<lvk::BufferHandle> tensorInputBuffer;
   lvk::Holder<lvk::BufferHandle> tensorOutputBuffer;
   lvk::Holder<lvk::TensorHandle> tensorInput;
@@ -1066,12 +876,12 @@ VULKAN_APP_MAIN {
 #endif // ANDROID
 
   auto loadNetwork = [&]() -> bool {
-    if (blobMlp.empty() || !parseMlp(blobMlp, mlp)) {
+    if (blobMlp.empty() || !lvk::parseMlp(blobMlp.data(), blobMlp.size(), mlp)) {
       LLOGW("Cannot load `%s`. Run `train_dfaoit.py` next to it.\n", modelFileName.c_str());
       return false;
     }
     // pack writes the k nearest fragments after 10 features (k >= 2) and resolve reads 3 outputs
-    const bool isExpectedNetwork = mlp.layers.size() == 3 && mlp.numInputs >= 12 && mlp.layers.back().numOutputs == 3;
+    const bool isExpectedNetwork = mlp.numLayers == 3 && mlp.numInputs >= 12 && mlp.layers[2].numOutputs == 3;
     if (!isExpectedNetwork) {
       LLOGW("`%s` is not the network this sample expects: 3 layers from at least 12 inputs to 3 outputs\n", modelFileName.c_str());
       return false;
@@ -1088,7 +898,7 @@ VULKAN_APP_MAIN {
       return {.format = lvk::Format_R_I8, .rank = 4, .dimensions = {1, tensorHeight, tensorWidth, channels}};
     };
     const lvk::TensorDesc descInput = tensorDesc(mlp.numInputs);
-    const lvk::TensorDesc descOutput = tensorDesc(mlp.layers.back().numOutputs);
+    const lvk::TensorDesc descOutput = tensorDesc(mlp.layers[mlp.numLayers - 1].numOutputs);
     lvk::Result result;
     auto isFailed = [&result]() {
       if (!result.isOk()) {
@@ -1096,40 +906,15 @@ VULKAN_APP_MAIN {
       }
       return !result.isOk();
     };
-    tensorInput = createTensorWithBuffer(ctx, descInput, tensorInputBuffer, "DFAOIT: input tensor", &result);
+    tensorInput = lvk::createTensorWithBuffer(*ctx, descInput, tensorInputBuffer, "DFAOIT: input tensor", &result);
     if (isFailed()) {
       return false;
     }
-    tensorOutput = createTensorWithBuffer(ctx, descOutput, tensorOutputBuffer, "DFAOIT: output tensor", &result);
+    tensorOutput = lvk::createTensorWithBuffer(*ctx, descOutput, tensorOutputBuffer, "DFAOIT: output tensor", &result);
     if (isFailed()) {
       return false;
     }
-    const std::vector<uint32_t> spirv = buildMlpGraph(mlp, tensorWidth, tensorHeight);
-    const lvk::Holder<lvk::ShaderModuleHandle> smGraph =
-        ctx->createShaderModule({spirv.data(), spirv.size() * sizeof(uint32_t), lvk::Stage_DataGraph, "Shader Module: DFAOIT graph"});
-    std::vector<lvk::DataGraphConstant> constants;
-    for (uint32_t i = 0; i != mlp.layers.size(); i++) {
-      const MlpLayer& layer = mlp.layers[i];
-      constants.push_back({.id = 2 * i,
-                           .format = lvk::Format_R_I8,
-                           .rank = 4,
-                           .dimensions = {layer.numOutputs, 1, 1, layer.numInputs},
-                           .data = layer.weights});
-      constants.push_back(
-          {.id = 2 * i + 1, .format = lvk::Format_R_I32, .rank = 1, .dimensions = {layer.numOutputs}, .data = layer.biases});
-    }
-    // the pipeline is described by the tensors it gets bound to, which may be optimally tiled copies of the buffer-aliasing ones
-    const lvk::TensorDesc boundInput = ctx->getTensorDesc(tensorInput);
-    const lvk::TensorDesc boundOutput = ctx->getTensorDesc(tensorOutput);
-    pipelineGraph = ctx->createDataGraphPipeline(
-        {
-            .smGraph = smGraph,
-            .inputs = {&boundInput, 1},
-            .outputs = {&boundOutput, 1},
-            .constants = {constants.data(), constants.size()},
-            .debugName = "DFAOIT: data graph",
-        },
-        &result);
+    pipelineGraph = lvk::createDataGraphPipelineFromMlp(*ctx, mlp, tensorInput, tensorOutput, "DFAOIT: data graph", &result);
     return !isFailed();
   };
   const bool networkReady = loadNetwork();
@@ -1138,17 +923,17 @@ VULKAN_APP_MAIN {
   // the same network as int8 cooperative matrices in a compute shader, which needs no VK_ARM_data_graph; tiles no wider than its
   // widest layer take the least shared memory
   uint32_t widestLayer = 0;
-  for (const MlpLayer& layer : mlp.layers) {
-    widestLayer = std::max(widestLayer, layer.numOutputs);
+  for (uint32_t i = 0; i != mlp.numLayers; i++) {
+    widestLayer = std::max(widestLayer, mlp.layers[i].numOutputs);
   }
-  const CooperativeMatrixShape tile =
-      networkReady ? getCooperativeMatrixShape(
-                         ctx, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, widestLayer)
-                   : CooperativeMatrixShape{};
+  const lvk::CooperativeMatrixShape tile =
+      networkReady ? lvk::getCooperativeMatrixShape(*ctx, lvk::Format_R_I8, lvk::Format_R_I8, lvk::Format_R_I32, widestLayer)
+                   : lvk::CooperativeMatrixShape{};
   std::vector<int8_t> weights;
   std::vector<int32_t> params;
   uint32_t sharedMemory = 0;
-  const std::string cooperativeConstants = tile.m ? buildMlpCooperative(mlp, tile, weights, params, sharedMemory) : std::string();
+  const std::string cooperativeConstants =
+      tile.m ? buildMlpCooperative(mlp, tile, kDfaoitCooperativeRows, weights, params, sharedMemory) : std::string();
   const bool cooperativeReady = tile.m && sharedMemory <= tile.maxSharedMemorySize;
   lvk::Holder<lvk::BufferHandle> cooperativeWeights;
   lvk::Holder<lvk::BufferHandle> cooperativeParams;

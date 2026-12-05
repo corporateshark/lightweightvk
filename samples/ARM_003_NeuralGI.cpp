@@ -2211,7 +2211,7 @@ bool loadGenerator(const std::vector<uint8_t>& blob, Generator& out) {
 std::vector<uint32_t> buildGeneratorGraph(const Generator& generator) {
   const std::vector<GraphLayer>& layers = generator.graphLayers;
   const int8_t* table = generator.graphTable.data();
-  TosaGraphBuilder graph(1, kBakeBatch, kSupportPoints);
+  lvk::TosaGraphBuilder graph(1, kBakeBatch, kSupportPoints);
   auto activation = [&graph, table](uint32_t value, const GraphLayer& layer) -> uint32_t {
     const uint32_t sum = graph.conv2d(value, layer.numOutputs, 0);
     return graph.table(graph.rescale(sum, false, layer.toActivation.data(), layer.toActivationShift.data(), 0), table);
@@ -2229,7 +2229,8 @@ std::vector<uint32_t> buildGeneratorGraph(const Generator& generator) {
   }
   const GraphLayer& last = layers.back();
   const uint32_t x = graph.rescale(stream, false, last.fromStream.data(), last.fromStreamShift.data(), 0);
-  return graph.build(graph.conv2d(x, last.numOutputs, 0));
+  const ldr::Span<const uint32_t> spirv = graph.build(graph.conv2d(x, last.numOutputs, 0));
+  return std::vector<uint32_t>(spirv.begin(), spirv.end());
 }
 
 bool triangleOverlapsCube(const vec3& a, const vec3& b, const vec3& c, float h) {
@@ -2765,9 +2766,9 @@ VULKAN_APP_MAIN {
     LLOGW("VK_ARM_tensors and VK_ARM_data_graph are not available: the generator cannot run as a data graph\n");
   }
 
-  const CooperativeMatrixShape tile =
-      nlgReady ? getCooperativeMatrixShape(ctx, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR)
-               : CooperativeMatrixShape{};
+  const lvk::CooperativeMatrixShape tile =
+      nlgReady ? lvk::getCooperativeMatrixShape(*ctx, lvk::Format_R_F16, lvk::Format_R_F16, lvk::Format_R_F32)
+               : lvk::CooperativeMatrixShape{};
   const bool isTiled = kBakeBatch % (tile.m * kCooperativeBlock) == 0 && kCooperativeOutputs % (tile.n * kCooperativeBlock) == 0 &&
                        kSupportPoints % (tile.k * kCooperativePcaSplits) == 0 && kGeneratorWidth % (tile.k * kCooperativeSplits) == 0;
   const bool cooperativeReady = tile.m && isTiled;
@@ -3037,9 +3038,9 @@ VULKAN_APP_MAIN {
       const lvk::TensorDesc descInput = {.format = lvk::Format_R_I8, .rank = 4, .dimensions = {1, kBakeBatch, 1, kSupportPoints}};
       const lvk::TensorDesc descOutput = {.format = lvk::Format_R_I32, .rank = 4, .dimensions = {1, kBakeBatch, 1, kCoefficients}};
       lvk::Result result;
-      nlgTensorInput = createTensorWithBuffer(ctx, descInput, nlgGraphInput, "NLG: graph input", &result);
+      nlgTensorInput = lvk::createTensorWithBuffer(*ctx, descInput, nlgGraphInput, "NLG: graph input", &result);
       if (result.isOk()) {
-        nlgTensorOutput = createTensorWithBuffer(ctx, descOutput, nlgGraphOutput, "NLG: graph output", &result);
+        nlgTensorOutput = lvk::createTensorWithBuffer(*ctx, descOutput, nlgGraphOutput, "NLG: graph output", &result);
       }
       if (result.isOk()) {
         logStartup("creating the generator's data graph");

@@ -145,7 +145,8 @@ cmake .. -DLVK_WITH_SLANG=ON
 
 LightweightVK supports [VK_ARM_tensors](https://registry.khronos.org/vulkan/specs/latest/man/html/VK_ARM_tensors.html) and
 [VK_ARM_data_graph](https://registry.khronos.org/vulkan/specs/latest/man/html/VK_ARM_data_graph.html). Neural networks run as data graph
-pipelines, and `lvk::VgfModel` (`lvk/HelpersVgf.h`) creates them from [VGF](https://github.com/arm/ai-ml-sdk-vgf-library) files.
+pipelines, and `lvk::VgfModel` (`lvk/HelpersVgf.h`) creates them from [VGF](https://github.com/arm/ai-ml-sdk-vgf-library) files;
+`lvk::createDataGraphPipelineFromMlp()` creates them from int8 networks, writing the SPIR-V of their TOSA graph with `lvk::TosaGraphBuilder`.
 Shaders never access tensors directly: a tensor aliases a buffer, which shaders reach through its device address, or a
 `TextureUsageBits_TensorAliasing` texture, which shaders sample or store.
 

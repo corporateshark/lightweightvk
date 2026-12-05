@@ -913,24 +913,7 @@ layout(push_constant) uniform constants {
   Params params;   // the folded biases, the multipliers, the shifts (kPaddedOutputs each), then the table
 } pc;
 
-// TOSA RESCALE with scale32 and single rounding, (value * multiplier + 2^(shift - 1)) >> shift in 64 bits, saturated to int8
-int rescale(int value, int multiplier, int shift, int zeroPoint) {
-  int hi;
-  int lo;
-  imulExtended(value, multiplier, hi, lo);
-  uint carry;
-  const uint low = uaddCarry(uint(lo), shift <= 32 ? 1u << (shift - 1) : 0u, carry);
-  const int high = hi + int(carry) + (shift > 32 ? 1 << (shift - 33) : 0);
-  int result;
-  if (shift >= 32) {
-    result = high >> (shift - 32);
-  } else {
-    const int top = high >> shift;
-    const int bottom = int((low >> shift) | (uint(high) << (32 - shift)));
-    result = top == (bottom >> 31) ? bottom : (high < 0 ? -1024 : 1024);
-  }
-  return clamp(clamp(result, -1024, 1024) + zeroPoint, -128, 127);
-}
+)" TOSA_RESCALE_GLSL R"(
 
 void storeOutput(uint pixel, uint channel, int acc, int multiplier, int shift) {
   const int q = rescale(acc, multiplier, shift, kOutputZeroPoint);
@@ -1642,7 +1625,7 @@ struct NeuralSuperSampling {
   }
 
   // the staged input rows and the C tiles of a workgroup of `kNssCooperativeCS`
-  static uint32_t getCooperativeSharedMemory(const CooperativeLayer& layer, const CooperativeMatrixShape& tile, uint32_t rows) {
+  static uint32_t getCooperativeSharedMemory(const CooperativeLayer& layer, const lvk::CooperativeMatrixShape& tile, uint32_t rows) {
     const uint32_t span = (tile.m - 1) * layer.stride + uint32_t(layer.kernelShape.z);
     const uint32_t stagedRows = (rows - 1) * layer.stride + uint32_t(layer.kernelShape.y);
     const uint32_t stagedChannels = (uint32_t(layer.kernelShape.w) + 15) / 16 * 16;
@@ -1651,7 +1634,7 @@ struct NeuralSuperSampling {
 
   // output rows per tile: 4 to load a B tile once for 4 A tiles, fewer if shared memory is short, 0 if even 1 row does not fit;
   // 1 for tiles larger than 16x16 (Adreno's 64x16 is slow and wrong with several accumulators)
-  static uint32_t getCooperativeRows(const CooperativeLayer& layer, const CooperativeMatrixShape& tile) {
+  static uint32_t getCooperativeRows(const CooperativeLayer& layer, const lvk::CooperativeMatrixShape& tile) {
     for (uint32_t rows = 4; rows; rows /= 2) {
       const bool isFewEnough = tile.m * tile.n <= kCooperativeMaxMultiRowTile;
       const bool isSharedMemoryEnough = getCooperativeSharedMemory(layer, tile, rows) <= tile.maxSharedMemorySize;
@@ -1666,7 +1649,7 @@ struct NeuralSuperSampling {
   // a direct layer: per tap and channel, the outputs) and the parameters (the biases with the input zero point folded in, the
   // multipliers, the shifts, then the table) of a layer, appended to `weights` and `params`; returns the GLSL constants of its shader
   static std::string buildCooperativeLayer(const CooperativeLayer& layer,
-                                           const CooperativeMatrixShape& tile,
+                                           const lvk::CooperativeMatrixShape& tile,
                                            bool isDirect,
                                            std::vector<int8_t>& weights,
                                            std::vector<int32_t>& params) {
@@ -1934,8 +1917,8 @@ struct NeuralSuperSampling {
 
     // the same network as int8 cooperative matrices in compute shaders, which needs no VK_ARM_* extension; 16-wide tiles pad
     // its 4 to 64 outputs the least
-    const CooperativeMatrixShape tile =
-        getCooperativeMatrixShape(ctx, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, 16);
+    const lvk::CooperativeMatrixShape tile =
+        lvk::getCooperativeMatrixShape(*ctx, lvk::Format_R_I8, lvk::Format_R_I8, lvk::Format_R_I32, 16);
     std::vector<CooperativeLayer> layers;
     std::vector<glm::ivec4> activations;
     uint32_t cooperativeOutputs[2] = {};
