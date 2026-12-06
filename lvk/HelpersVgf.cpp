@@ -522,6 +522,56 @@ bool parseMlp(const void* data, size_t size, Mlp& outMlp) {
   return true;
 }
 
+void getRescaleMultiplier(double scale, int32_t& outMultiplier, int8_t& outShift) {
+  // scale = mantissa * 2^(31 - shift), mantissa in [0.5, 1)
+  double mantissa = scale;
+  int32_t shift = 31;
+  while (mantissa >= 1.0) {
+    mantissa *= 0.5;
+    shift--;
+  }
+  while (mantissa > 0.0 && mantissa < 0.5) {
+    mantissa *= 2.0;
+    shift++;
+  }
+  // rounded to nearest, ties to even
+  const double scaled = mantissa * double(1ll << 31);
+  int64_t multiplier = (int64_t)scaled;
+  const double fraction = scaled - double(multiplier);
+  const bool isRoundedUp = fraction > 0.5 || (fraction == 0.5 && (multiplier & 1));
+  multiplier += isRoundedUp ? 1 : 0;
+  if (multiplier == (1ll << 31)) {
+    multiplier /= 2;
+    shift--;
+  }
+  outMultiplier = (int32_t)multiplier;
+  outShift = (int8_t)(shift < 2 ? 2 : shift > 62 ? 62 : shift);
+}
+
+void evaluateMlp(const Mlp& mlp, const int8_t* inputs, int8_t* outputs) {
+  std::vector<int32_t> values(inputs, inputs + mlp.numInputs);
+  int32_t inputZeroPoint = mlp.inputZeroPoint;
+  for (uint32_t l = 0; l != mlp.numLayers; l++) {
+    const MlpLayer& layer = mlp.layers[l];
+    std::vector<int32_t> next(layer.numOutputs);
+    for (uint32_t o = 0; o != layer.numOutputs; o++) {
+      int64_t acc = layer.biases[o];
+      for (uint32_t i = 0; i != layer.numInputs; i++) {
+        acc += int64_t(values[i] - inputZeroPoint) * layer.weights[size_t(o) * layer.numInputs + i];
+      }
+      const int64_t scaled =
+          ((acc * layer.multipliers[o] + (int64_t(1) << (layer.shifts[o] - 1))) >> layer.shifts[o]) + layer.outputZeroPoint;
+      const int32_t value = (int32_t)(scaled < -128 ? -128 : scaled > 127 ? 127 : scaled);
+      next[o] = layer.activation == MlpActivation_Sigmoid ? layer.table[value + 128] : value;
+    }
+    values = std::move(next);
+    inputZeroPoint = layer.outputZeroPoint;
+  }
+  for (size_t o = 0; o != values.size(); o++) {
+    outputs[o] = (int8_t)values[o];
+  }
+}
+
 namespace {
 
 // the SPIR-V (spirv.core.grammar.json) and TOSA.001000.1 numbers the graph uses

@@ -113,6 +113,12 @@ struct Mlp {
 // biases, int32 multipliers, int8 shifts and, for a sigmoid, its int8 table. The layers point into `data`, which has to outlive `outMlp`
 [[nodiscard]] bool parseMlp(const void* data, size_t size, Mlp& outMlp);
 
+// the multiplier and shift of a TOSA `scale32` RESCALE by `scale`: (value * multiplier + 2^(shift - 1)) >> shift, shift in [2, 62]
+void getRescaleMultiplier(double scale, int32_t& outMultiplier, int8_t& outShift);
+
+// `mlp` on the CPU, bit for bit as its TOSA graph runs it: `mlp.numInputs` int8 inputs into the int8 outputs of its last layer
+void evaluateMlp(const Mlp& mlp, const int8_t* inputs, int8_t* outputs);
+
 // SPIR-V of a TOSA integer graph (SPV_ARM_graph, TOSA.001000.1) over NHWC tensors [1, height, width, channels], written one
 // operator at a time from the int8 graph input: an int8 1x1 CONV2D into int32 (the weights and biases of the i-th one are the
 // graph constants 2i and 2i + 1), a per-channel RESCALE between int8 and int32, a TABLE of 256 int8 entries, an int32 ADD.

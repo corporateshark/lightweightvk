@@ -13,7 +13,10 @@
  detail come from coarser detail mips. Data: `deploy_content.py`, or `make_nvdb.py` in third-party/content/src/neural/nvdb.
 
  Inference (`--inference`): `cm` int8 cooperative matrices and `graph` int8 VK_ARM_data_graph (identical) decode visible leaves
- into a brick cache at levels 0-1 over all clouds at level 2; `glsl` evaluates the float MLP per sample. The int8 network is made
+ into a brick cache at levels 0-1 over all clouds at level 2 (the UI switches between the two, each grayed out without the
+ extensions it runs on, and decodes everything again); `glsl` evaluates the float MLP per sample. The data graph infers a whole
+ batch whatever it holds: it decodes the bricks once half a batch is queued or the queue has waited 16 frames. The set of clouds
+ not shown (neural or uncompressed) is decoded and lit in the background once the shown one is done. The int8 network is made
  out of the float one at start-up (calibration and quantization-aware fine-tuning on the CPU) and cached as `nvdb_int8.bin` in the
  content folder; `--requantize` makes it again.
 
@@ -36,6 +39,7 @@ enum {
   kMaxClouds = 10,
   kLeafSize = 8,
   kLeafVoxels = kLeafSize * kLeafSize * kLeafSize,
+  kLightScale = 4,
   kScatterScale = 4,
   kScatterPasses = 96,
   kCoarseScale = 4,
@@ -43,6 +47,8 @@ enum {
   kScatterCloudsSettling = 3,
   kScatterPaths = 2,
   kGraphLeavesPerFrame = 2048,
+  kGraphMinWait = 4, // frames between two data graph runs of an atlas: the queue it reads back has seen the last run
+  kGraphMaxWait = 16, // frames a data graph lets fewer than half a batch of bricks wait
   kCooperativeRows = 256,
   kMaxLod = 3,
   kBaseLod = 2,
@@ -541,6 +547,8 @@ void main() {
 }
 )";
 
+// a leaf's majorant: with the float network, the largest density it gives at the voxels of a leaf near any (x1.3, the voxel
+// centres miss the peaks between them); with decoded voxels, the largest one within a voxel of the leaf
 const char* kCodeMajorantCS = R"(
 layout (local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
@@ -552,44 +560,28 @@ layout (set = 0, binding = 2, r32f) uniform image3D kImages3D[];
 )" CLOUD_TYPES_GLSL R"(
 layout(push_constant) uniform constants {
   Instances instances;
+  Instances lightInstances;
   uint instance;
   uint samplerLinear;
   uint imageMajorant;
 } pc;
 )" CLOUD_FUNCTIONS_GLSL R"(
-void main() {
-  Instance c = pc.instances.instance[pc.instance];
-  ivec3 cell = ivec3(gl_GlobalInvocationID);
-  if (any(greaterThanEqual(cell, ivec3(c.dims.xyz / kLeaf))) || imageLoad(kImages3D[pc.imageMajorant], cell).r <= 0.0) {
-    return;
-  }
-  float majorant = 0.0;
-  for (int z = 0; z != 8; z++) {
-    for (int y = 0; y != 8; y++) {
-      for (int x = 0; x != 8; x++) {
-        majorant = max(majorant, sampleDensity(c, vec3(cell * 8 + ivec3(x, y, z)) + 0.5));
+// the largest texel of `tex` the trilinear filter reaches from `cell`
+float getTexelMax(uint tex, Instance c, ivec3 cell) {
+  ivec3 size = textureSize(kTextures3D[nonuniformEXT(tex)], 0);
+  int n = size.x / int(c.dims.x / kLeaf);
+  ivec3 lo = max(cell * n - 1, ivec3(0));
+  ivec3 hi = min(cell * n + n, size - 1);
+  float texelMax = 0.0;
+  for (int z = lo.z; z <= hi.z; z++) {
+    for (int y = lo.y; y <= hi.y; y++) {
+      for (int x = lo.x; x <= hi.x; x++) {
+        texelMax = max(texelMax, texelFetch(kTextures3D[nonuniformEXT(tex)], ivec3(x, y, z), 0).r);
       }
     }
   }
-  imageStore(kImages3D[pc.imageMajorant], cell, vec4(max(majorant * 1.3, 1e-4)));
+  return texelMax;
 }
-)";
-
-const char* kCodeMajorantDenseCS = R"(
-layout (local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
-
-layout (set = 0, binding = 0) uniform texture3D kTextures3D[];
-layout (set = 0, binding = 1) uniform sampler kSamplers[];
-layout (set = 0, binding = 2, r32f) uniform writeonly image3D kImages3D[];
-
-#define kSamplerLinear pc.samplerLinear
-)" CLOUD_TYPES_GLSL R"(
-layout(push_constant) uniform constants {
-  Instances instances;
-  uint instance;
-  uint samplerLinear;
-  uint imageMajorant;
-} pc;
 
 void main() {
   Instance c = pc.instances.instance[pc.instance];
@@ -597,19 +589,25 @@ void main() {
   if (any(greaterThanEqual(cell, ivec3(c.dims.xyz / kLeaf)))) {
     return;
   }
-  ivec3 size = textureSize(kTextures3D[nonuniformEXT(c.texDensity)], 0);
-  int n = size.x / int(c.dims.x / kLeaf);
-  ivec3 lo = max(cell * n - 1, ivec3(0));
-  ivec3 hi = min(cell * n + n, size - 1);
   float majorant = 0.0;
-  for (int z = lo.z; z <= hi.z; z++) {
-    for (int y = lo.y; y <= hi.y; y++) {
-      for (int x = lo.x; x <= hi.x; x++) {
-        majorant = max(majorant, texelFetch(kTextures3D[nonuniformEXT(c.texDensity)], ivec3(x, y, z), 0).r);
+#ifdef CLOUD_NEURAL
+  if (imageLoad(kImages3D[pc.imageMajorant], cell).r <= 0.0) {
+    return;
+  }
+  for (int z = 0; z != 8; z++) {
+    for (int y = 0; y != 8; y++) {
+      for (int x = 0; x != 8; x++) {
+        majorant = max(majorant, sampleDensity(c, vec3(cell * 8 + ivec3(x, y, z)) + 0.5));
       }
     }
   }
-  imageStore(kImages3D[pc.imageMajorant], cell, vec4(majorant * c.dims.w));
+  majorant = max(majorant * 1.3, 1e-4);
+#else
+  // the density the marcher samples, and the coarser one the light samples
+  uint texLight = pc.lightInstances.instance[pc.instance].texDensity;
+  majorant = max(getTexelMax(c.texDensity, c, cell), getTexelMax(texLight, c, cell)) * c.dims.w;
+#endif
+  imageStore(kImages3D[pc.imageMajorant], cell, vec4(majorant));
 }
 )";
 
@@ -709,6 +707,11 @@ bool getVoxel(uint row, out Instance c, out ivec3 voxel, out vec3 l) {
   return true;
 }
 
+// the int8 inputs of the network, as TOSA takes them: the texels in [0, 1] as [-128, 127]
+ivec4 quantizeFeatures(vec4 features) {
+  return clamp(ivec4(round(features * 255.0)) - 128, ivec4(-128), ivec4(127));
+}
+
 void storeVoxel(Instance c, ivec3 voxel, vec3 l, int q) {
   float fade = clamp(leafFade(c, l), 0.0, 1.0);
   imageStore(kImages3D[pc.imageDensity], voxel, vec4((float(q) + 128.0) / 255.0 * fade));
@@ -726,12 +729,8 @@ void main() {
   }
   vec4 features[1 + kNumPeriods];
   decodeFeatures(c, l, float(pc.lod), features);
-  for (int i = 0; i != 1 + kNumPeriods; i++) {
-    ivec4 q = clamp(ivec4(round(features[i] * 255.0)) - 128, ivec4(-128), ivec4(127));
-    pc.tensorInput.value[row * uint(kNumInputs) + uint(4 * i)] = int8_t(q.x);
-    pc.tensorInput.value[row * uint(kNumInputs) + uint(4 * i + 1)] = int8_t(q.y);
-    pc.tensorInput.value[row * uint(kNumInputs) + uint(4 * i + 2)] = int8_t(q.z);
-    pc.tensorInput.value[row * uint(kNumInputs) + uint(4 * i + 3)] = int8_t(q.w);
+  for (int i = 0; i != kNumInputs; i++) {
+    pc.tensorInput.value[row * uint(kNumInputs) + uint(i)] = int8_t(quantizeFeatures(features[i / 4])[i % 4]);
   }
 }
 )";
@@ -923,8 +922,6 @@ const char* kCodeDecodeCooperativePrefix = R"(
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 )";
 
-const char* kCodeDecodeCooperative = CLOUD_DECODE_GLSL;
-
 const char* kCodeDecodeCooperativeCS = R"(
 shared int8_t sA[kRows * kStrideA];
 shared int sC[kRows / kMinSubgroupSize * kTileM * kStrideC];
@@ -942,12 +939,8 @@ void main() {
   if (isValid) {
     vec4 features[1 + kNumPeriods];
     decodeFeatures(c, l, float(pc.lod), features);
-    for (int i = 0; i != 1 + kNumPeriods; i++) {
-      ivec4 q = clamp(ivec4(round(features[i] * 255.0)) - 128, ivec4(-128), ivec4(127));
-      sA[row * kStrideA + uint(4 * i)] = int8_t(q.x);
-      sA[row * kStrideA + uint(4 * i + 1)] = int8_t(q.y);
-      sA[row * kStrideA + uint(4 * i + 2)] = int8_t(q.z);
-      sA[row * kStrideA + uint(4 * i + 3)] = int8_t(q.w);
+    for (int i = 0; i != kNumInputs; i++) {
+      sA[row * kStrideA + uint(i)] = int8_t(quantizeFeatures(features[i / 4])[i % 4]);
     }
   }
   subgroupMemoryBarrierShared();
@@ -1330,6 +1323,7 @@ enum Inference {
 
 enum GPUTimestamp {
   GPUTimestamp_Begin = 0,
+  GPUTimestamp_Background,
   GPUTimestamp_Decode,
   GPUTimestamp_Light,
   GPUTimestamp_Trace,
@@ -1446,10 +1440,14 @@ struct BrickAtlas {
   uint32_t slotSize = 0;
   uint32_t numSlots = 0;
   lvk::Holder<lvk::TextureHandle> texture;
+  uint32_t getBrickVoxels() const {
+    return slotSize * slotSize * slotSize;
+  }
 };
 
 struct MajorantPushConstants {
   uint64_t instances;
+  uint64_t lightInstances;
   uint32_t instance;
   uint32_t samplerLinear;
   uint32_t imageMajorant;
@@ -1563,6 +1561,14 @@ struct CloudSet {
   }
 };
 
+// where a set's clouds are in a frame: decoded, at the level of detail they end up at, lit
+struct CloudSetProgress {
+  bool isDensityReady = false;
+  bool isRefining = false;
+  bool isInstancesChanged = false;
+  bool isLightReady = false;
+};
+
 struct CloudPlacement {
   vec2 center;
   float altitude;
@@ -1584,31 +1590,224 @@ const CloudPlacement kPlacements[kMaxClouds] = {
 
 const float kVoxelSize = 4.0f;
 
-// a 3D texture the GPU writes, zeroed, `scale` times smaller than `dims`
+// a 3D texture of `data`
 lvk::Holder<lvk::TextureHandle> createVolume(lvk::IContext* ctx,
                                              lvk::Format format,
                                              lvk::Dimensions dims,
-                                             uint32_t scale,
+                                             lvk::TextureUsageFlags usage,
+                                             const void* data,
                                              const char* debugName) {
-  const lvk::Dimensions size = {dims.width / scale, dims.height / scale, dims.depth / scale};
-  const std::vector<uint8_t> zeros(size_t(lvk::getTextureBytesPerLayer(size.width, size.height, format, 0)) * size.depth, 0);
   return ctx->createTexture({
       .type = lvk::TextureType_3D,
       .format = format,
-      .dimensions = size,
-      .usage = lvk::TextureUsageBits_Sampled | lvk::TextureUsageBits_Storage,
-      .data = zeros.data(),
+      .dimensions = dims,
+      .usage = usage,
+      .data = data,
       .debugName = debugName,
   });
 }
 
-void createLightTextures(lvk::IContext* ctx, uint32_t lightScale, Cloud& cloud) {
-  cloud.texLight = createVolume(ctx, lvk::Format_R_F16, cloud.dims, lightScale, "Texture: cloud light");
-  cloud.texScatter = createVolume(ctx, lvk::Format_RGBA_F16, cloud.dims, kScatterScale, "Texture: cloud scattering");
+// a 3D texture the GPU writes, zeroed
+lvk::Holder<lvk::TextureHandle> createVolume(lvk::IContext* ctx, lvk::Format format, lvk::Dimensions dims, const char* debugName) {
+  const std::vector<uint8_t> zeros(size_t(lvk::getTextureBytesPerLayer(dims.width, dims.height, format, 0)) * dims.depth, 0);
+  return createVolume(ctx, format, dims, lvk::TextureUsageBits_Sampled | lvk::TextureUsageBits_Storage, zeros.data(), debugName);
+}
+
+void createLightTextures(lvk::IContext* ctx, Cloud& cloud) {
+  cloud.texLight = createVolume(ctx, lvk::Format_R_F16, cloud.dims.divide3D(kLightScale), "Texture: cloud light");
+  cloud.texScatter = createVolume(ctx, lvk::Format_RGBA_F16, cloud.dims.divide3D(kScatterScale), "Texture: cloud scattering");
 }
 
 lvk::Holder<lvk::TextureHandle> createDecodedTexture(lvk::IContext* ctx, lvk::Dimensions dims, int lod) {
-  return createVolume(ctx, lvk::Format_R_UN8, dims, 1u << lod, "Texture: cloud density decoded");
+  return createVolume(ctx, lvk::Format_R_UN8, dims.divide3D(1u << lod), "Texture: cloud density decoded");
+}
+
+lvk::Holder<lvk::BufferHandle> createStorageBuffer(lvk::IContext* ctx, size_t size, const void* data, const char* debugName) {
+  return ctx->createBuffer({
+      .usage = lvk::BufferUsageBits_Storage,
+      .storage = lvk::StorageType_Device,
+      .size = size,
+      .data = data,
+      .debugName = debugName,
+  });
+}
+
+// calls `fn(x, y, z)` for every voxel of `dims`, x innermost
+template<typename Fn>
+void forEachVoxel(lvk::Dimensions dims, const Fn& fn) {
+  for (uint32_t z = 0; z != dims.depth; z++) {
+    for (uint32_t y = 0; y != dims.height; y++) {
+      for (uint32_t x = 0; x != dims.width; x++) {
+        fn(x, y, z);
+      }
+    }
+  }
+}
+
+// a pipeline and the shader module it is made of, which LVK keeps using
+template<typename PipelineHandle>
+struct Program {
+  lvk::Holder<lvk::ShaderModuleHandle> sm;
+  lvk::Holder<PipelineHandle> pipeline;
+};
+
+Program<lvk::ComputePipelineHandle> createComputeProgram(lvk::IContext* ctx, const std::string& code, const char* debugName) {
+  lvk::Holder<lvk::ShaderModuleHandle> sm = ctx->createShaderModule({code.c_str(), lvk::Stage_Comp, debugName});
+  lvk::Holder<lvk::ComputePipelineHandle> pipeline = ctx->createComputePipeline({.smComp = sm});
+  return {.sm = std::move(sm), .pipeline = std::move(pipeline)};
+}
+
+// the brick cache of the real-time renderer: a brick table entry and a feedback word per cell of every cloud, two atlases of
+// bricks, their slots and the queues of bricks to decode
+struct BrickCache {
+  BrickAtlas atlases[kBrickLods];
+  uint32_t numLeaves = 0; // of the rendered clouds
+  uint32_t numCells = 0;
+  lvk::Holder<lvk::BufferHandle> bufLeafList;
+  lvk::Holder<lvk::BufferHandle> bufLeafCells;
+  lvk::Holder<lvk::BufferHandle> bufBricks;
+  lvk::Holder<lvk::BufferHandle> bufFeedback;
+  lvk::Holder<lvk::BufferHandle> bufOwners;
+  lvk::Holder<lvk::BufferHandle> bufLastUsed;
+  lvk::Holder<lvk::BufferHandle> bufFreeSlots;
+  lvk::Holder<lvk::BufferHandle> bufCandidates;
+  lvk::Holder<lvk::BufferHandle> bufQueue;
+  lvk::Holder<lvk::BufferHandle> bufStates;
+  lvk::Holder<lvk::BufferHandle> bufStatesReadback;
+  Program<lvk::ComputePipelineHandle> program;
+  uint64_t graphFrames[kBrickLods] = {}; // the last frame the data graph decoded each atlas
+
+  uint32_t getNumSlots() const {
+    return atlases[0].numSlots + atlases[1].numSlots;
+  }
+  float getAtlasMB() const {
+    float atlasMB = 0.0f;
+    for (const BrickAtlas& atlas : atlases) {
+      const float size = float(atlas.slotsPerAxis * atlas.slotSize);
+      atlasMB += size * size * size / (1024.0f * 1024.0f);
+    }
+    return atlasMB;
+  }
+  // the states of the atlases the last frame read back
+  const AtlasState* getLastStates(lvk::IContext* ctx) const {
+    ctx->invalidateMappedMemory(bufStatesReadback, 0, sizeof(AtlasState) * kBrickLods);
+    return (const AtlasState*)ctx->getMappedPtr(bufStatesReadback);
+  }
+
+  // every brick evicted, every slot free: the cache fills with the bricks the marcher asks for
+  void reset(lvk::IContext* ctx) const {
+    const uint32_t numSlots = getNumSlots();
+    const std::vector<uint32_t> zeros(std::max(numCells, numSlots), 0);
+    std::vector<uint32_t> freeSlots(numSlots, 0);
+    for (uint32_t i = 0; i != numSlots; i++) {
+      freeSlots[i] = i < atlases[0].numSlots ? i : i - atlases[0].numSlots;
+    }
+    const AtlasState states[kBrickLods] = {{.freeCount = atlases[0].numSlots}, {.freeCount = atlases[1].numSlots}};
+    ctx->upload(bufBricks, zeros.data(), numCells * sizeof(uint32_t));
+    ctx->upload(bufFeedback, zeros.data(), numCells * sizeof(uint32_t));
+    ctx->upload(bufOwners, zeros.data(), numSlots * sizeof(uint32_t));
+    ctx->upload(bufLastUsed, zeros.data(), numSlots * sizeof(uint32_t));
+    ctx->upload(bufFreeSlots, freeSlots.data(), numSlots * sizeof(uint32_t));
+    ctx->upload(bufStates, states, sizeof(states));
+    ctx->upload(bufStatesReadback, states, sizeof(states));
+  }
+
+  // the five passes that turn the marcher's feedback into bricks to decode; returns a bit per atlas whose queue is decoded this
+  // frame. The cooperative matrices decode both atlases every frame; the data graph infers a whole batch whatever it holds: it
+  // decodes one atlas per frame, once half a batch is queued or the queue has waited kGraphMaxWait frames since its last run
+  uint32_t cmdPlan(lvk::IContext* ctx, lvk::ICommandBuffer& buf, uint64_t frameIndex, uint32_t stamp, bool isCooperative) {
+    const AtlasState* lastStates = getLastStates(ctx);
+    const uint32_t rows = kGraphLeavesPerFrame * kLeafVoxels;
+    const uint32_t graphLod = uint32_t(frameIndex % kBrickLods);
+    const uint32_t graphBatch = rows / atlases[graphLod].getBrickVoxels();
+    const uint32_t queued = lastStates[graphLod].tail - lastStates[graphLod].head;
+    const uint64_t graphWait = frameIndex - graphFrames[graphLod];
+    const bool isGraphDue = !isCooperative && queued && graphWait >= kGraphMinWait &&
+                            (2 * queued >= graphBatch || graphWait >= kGraphMaxWait);
+    graphFrames[graphLod] = isGraphDue ? frameIndex : graphFrames[graphLod];
+    auto getBudget = [&](uint32_t lod) -> uint32_t {
+      return isCooperative ? rows / kBrickLods / atlases[lod].getBrickVoxels() : lod == graphLod && isGraphDue ? graphBatch : 0;
+    };
+    lvk::BufferHandle buffers[] = {
+        bufLeafCells, bufBricks, bufFeedback, bufOwners, bufLastUsed, bufFreeSlots, bufCandidates, bufQueue, bufStates};
+    const uint32_t maxSlots = std::max(atlases[0].numSlots, atlases[1].numSlots);
+    const lvk::Dimensions groups[] = {
+        {(numLeaves + 63) / 64, 1, 1}, {1, 1, 1}, {(maxSlots + 63) / 64, kBrickLods, 1}, {kCacheCandidates / 64, kBrickLods, 1}, {1, 1, 1}};
+    buf.cmdBindComputePipeline(program.pipeline);
+    for (uint32_t pass = 0; pass != 5; pass++) {
+      buf.cmdPushConstants(CachePushConstants{
+          .leafCells = ctx->gpuAddress(bufLeafCells),
+          .leafList = ctx->gpuAddress(bufLeafList),
+          .bricks = ctx->gpuAddress(bufBricks),
+          .feedback = ctx->gpuAddress(bufFeedback),
+          .owners = ctx->gpuAddress(bufOwners),
+          .lastUsed = ctx->gpuAddress(bufLastUsed),
+          .freeSlots = ctx->gpuAddress(bufFreeSlots),
+          .candidates = ctx->gpuAddress(bufCandidates),
+          .queue = ctx->gpuAddress(bufQueue),
+          .states = ctx->gpuAddress(bufStates),
+          .numLeaves = numLeaves,
+          .stamp = stamp,
+          .pass = pass,
+          .numSlots = {atlases[0].numSlots, atlases[1].numSlots},
+          .budget = {getBudget(0), getBudget(1)},
+      });
+      buf.cmdDispatch(groups[pass],
+                      {.buffers = {buffers, std::size(buffers)},
+                       .buffersSrcStages = lvk::PipelineStageFlags(lvk::PipelineStageBits_Fragment | lvk::PipelineStageBits_Compute |
+                                                                   lvk::PipelineStageBits_Transfer)});
+    }
+    return isCooperative ? (1u << kBrickLods) - 1 : isGraphDue ? 1u << graphLod : 0u;
+  }
+};
+
+BrickAtlas createBrickAtlas(lvk::IContext* ctx, uint32_t slotsPerAxis, uint32_t lod) {
+  const uint32_t slotSize = (kLeafSize >> lod) + 2;
+  const uint32_t size = slotsPerAxis * slotSize;
+  return {
+      .slotsPerAxis = slotsPerAxis,
+      .slotSize = slotSize,
+      .numSlots = slotsPerAxis * slotsPerAxis * slotsPerAxis,
+      .texture = createVolume(ctx, lvk::Format_R_UN8, {size, size, size}, "Texture: cloud bricks"),
+  };
+}
+
+// the cache of the leaves of `model`, `slotsPerAxis` bricks along each axis of its atlases, empty until reset()
+BrickCache createBrickCache(lvk::IContext* ctx, const NeuralModel& model, const int slotsPerAxis[kBrickLods]) {
+  const uint32_t slots0 = (uint32_t)std::clamp(slotsPerAxis[0], 4, 64);
+  const uint32_t slots1 = (uint32_t)std::clamp(slotsPerAxis[1], 4, 64);
+  const uint32_t numSlots = slots0 * slots0 * slots0 + slots1 * slots1 * slots1;
+  const std::string code = "const uint kKeepFrames = " + std::to_string(kBrickKeepFrames) +
+                           "u;\nconst uint kCandidates = " + std::to_string(kCacheCandidates) +
+                           "u;\nconst uint kQueue = " + std::to_string(kCacheQueue) + "u;\n" + kCodeCacheCS;
+  return {
+      .atlases = {createBrickAtlas(ctx, slots0, 0), createBrickAtlas(ctx, slots1, 1)},
+      .numLeaves = uint32_t(model.leafCells.size()),
+      .numCells = model.numCells,
+      .bufLeafList = createStorageBuffer(ctx, model.leafList.size() * sizeof(uint32_t), model.leafList.data(), "Buffer: leaves to decode"),
+      .bufLeafCells =
+          createStorageBuffer(ctx, model.leafCells.size() * sizeof(uint32_t), model.leafCells.data(), "Buffer: cell of every leaf"),
+      .bufBricks = createStorageBuffer(ctx, model.numCells * sizeof(uint32_t), nullptr, "Buffer: brick of every cell"),
+      .bufFeedback = createStorageBuffer(ctx, model.numCells * sizeof(uint32_t), nullptr, "Buffer: cell feedback"),
+      .bufOwners = createStorageBuffer(ctx, numSlots * sizeof(uint32_t), nullptr, "Buffer: brick owners"),
+      .bufLastUsed = createStorageBuffer(ctx, numSlots * sizeof(uint32_t), nullptr, "Buffer: brick last use"),
+      .bufFreeSlots = createStorageBuffer(ctx, numSlots * sizeof(uint32_t), nullptr, "Buffer: free brick slots"),
+      .bufCandidates = createStorageBuffer(ctx, kBrickLods * kCacheCandidates * sizeof(uint32_t), nullptr, "Buffer: brick candidates"),
+      .bufQueue = createStorageBuffer(ctx, kBrickLods * kCacheQueue * 4 * sizeof(uint32_t), nullptr, "Buffer: bricks to decode"),
+      .bufStates = ctx->createBuffer({
+          .usage = lvk::BufferUsageBits_Storage | lvk::BufferUsageBits_Indirect,
+          .storage = lvk::StorageType_Device,
+          .size = sizeof(AtlasState) * kBrickLods,
+          .debugName = "Buffer: brick atlas states",
+      }),
+      .bufStatesReadback = ctx->createBuffer({
+          .usage = lvk::BufferUsageBits_Storage,
+          .storage = lvk::StorageType_HostVisible,
+          .size = sizeof(AtlasState) * kBrickLods,
+          .debugName = "Buffer: brick atlas states readback",
+      }),
+      .program = createComputeProgram(ctx, code, "Program: brick cache"),
+  };
 }
 
 void appendFloats(std::string& out, const char* name, const float* values, size_t count) {
@@ -1681,7 +1880,6 @@ std::string getNetworkGLSL(const NeuralNetwork& network) {
 bool loadNeuralClouds(lvk::IContext* ctx,
                       const std::vector<uint8_t>& file,
                       uint32_t numClouds,
-                      uint32_t lightScale,
                       bool isDecodedToVoxels,
                       Cloud* outClouds,
                       NeuralModel& outModel) {
@@ -1748,21 +1946,16 @@ bool loadNeuralClouds(lvk::IContext* ctx,
     const uint32_t half = size / 2;
     const size_t nextAt = detail.size();
     detail.resize(nextAt + size_t(half) * half * half * 4);
-    for (uint32_t z = 0; z != half; z++) {
-      for (uint32_t y = 0; y != half; y++) {
-        for (uint32_t x = 0; x != half; x++) {
-          for (uint32_t channel = 0; channel != 4; channel++) {
-            uint32_t sum = 4;
-            for (uint32_t n = 0; n != 8; n++) {
-              sum +=
-                  detail[levelAt + ((2 * x + (n & 1)) + size_t(size) * ((2 * y + (n >> 1 & 1)) + size_t(size) * (2 * z + (n >> 2)))) * 4 +
-                         channel];
-            }
-            detail[nextAt + (x + size_t(half) * (y + size_t(half) * z)) * 4 + channel] = uint8_t(sum / 8);
-          }
+    forEachVoxel({half, half, half}, [&](uint32_t x, uint32_t y, uint32_t z) {
+      for (uint32_t channel = 0; channel != 4; channel++) {
+        uint32_t sum = 4;
+        for (uint32_t n = 0; n != 8; n++) {
+          sum += detail[levelAt + ((2 * x + (n & 1)) + size_t(size) * ((2 * y + (n >> 1 & 1)) + size_t(size) * (2 * z + (n >> 2)))) * 4 +
+                        channel];
         }
+        detail[nextAt + (x + size_t(half) * (y + size_t(half) * z)) * 4 + channel] = uint8_t(sum / 8);
       }
-    }
+    });
     levelAt = nextAt;
     numDetailLevels++;
   }
@@ -1860,31 +2053,23 @@ bool loadNeuralClouds(lvk::IContext* ctx,
     const uint32_t gz = lz + 1;
     std::vector<uint8_t> latents(size_t(gx) * gy * gz * 4, 0);
     uint32_t node = 0;
-    for (int32_t z = 0; z != (int32_t)gz; z++) {
-      for (int32_t y = 0; y != (int32_t)gy; y++) {
-        for (int32_t x = 0; x != (int32_t)gx; x++) {
-          const bool isUsed = hasLeaf(x, y, z) || hasLeaf(x - 1, y, z) || hasLeaf(x, y - 1, z) || hasLeaf(x - 1, y - 1, z) ||
-                              hasLeaf(x, y, z - 1) || hasLeaf(x - 1, y, z - 1) || hasLeaf(x, y - 1, z - 1) || hasLeaf(x - 1, y - 1, z - 1);
-          if (isUsed && node != numNodes) {
-            memcpy(&latents[(x + size_t(gx) * (y + size_t(gy) * z)) * 4], nodes + size_t(node) * 4, 4);
-            node++;
-          }
-        }
+    forEachVoxel({gx, gy, gz}, [&](int32_t x, int32_t y, int32_t z) {
+      const bool isUsed = hasLeaf(x, y, z) || hasLeaf(x - 1, y, z) || hasLeaf(x, y - 1, z) || hasLeaf(x - 1, y - 1, z) ||
+                          hasLeaf(x, y, z - 1) || hasLeaf(x - 1, y, z - 1) || hasLeaf(x, y - 1, z - 1) || hasLeaf(x - 1, y - 1, z - 1);
+      if (isUsed && node != numNodes) {
+        memcpy(&latents[(x + size_t(gx) * (y + size_t(gy) * z)) * 4], nodes + size_t(node) * 4, 4);
+        node++;
       }
-    }
+    });
     if (node != numNodes) {
       return false;
     }
     std::vector<uint32_t> leafCoords;
-    for (int32_t z = 0; z != (int32_t)lz; z++) {
-      for (int32_t y = 0; y != (int32_t)ly; y++) {
-        for (int32_t x = 0; x != (int32_t)lx; x++) {
-          if (hasLeaf(x, y, z)) {
-            leafCoords.push_back(uint32_t(x) | uint32_t(y) << 10 | uint32_t(z) << 20);
-          }
-        }
+    forEachVoxel({lx, ly, lz}, [&](uint32_t x, uint32_t y, uint32_t z) {
+      if (hasLeaf(x, y, z)) {
+        leafCoords.push_back(x | y << 10 | z << 20);
       }
-    }
+    });
     if (index >= numClouds) {
       outModel.network.clouds.push_back({.gx = gx, .gy = gy, .gz = gz, .latents = std::move(latents), .leaves = std::move(leafCoords)});
       continue;
@@ -1895,18 +2080,14 @@ bool loadNeuralClouds(lvk::IContext* ctx,
     outModel.numCells += uint32_t(numCells);
     std::vector<uint8_t> leaves(size_t(lx + 2) * (ly + 2) * (lz + 2), 0);
     std::vector<float> majorant(numCells, 0.0f);
-    for (int32_t z = 0; z != (int32_t)lz; z++) {
-      for (int32_t y = 0; y != (int32_t)ly; y++) {
-        for (int32_t x = 0; x != (int32_t)lx; x++) {
-          bool isNear = hasLeaf(x, y, z);
-          for (int32_t n = 0; isDecodedToVoxels && !isNear && n != 27; n++) {
-            isNear = hasLeaf(x + n % 3 - 1, y + n / 3 % 3 - 1, z + n / 9 - 1);
-          }
-          majorant[x + size_t(lx) * (y + size_t(ly) * z)] = isNear ? 1.0f : 0.0f;
-          leaves[(x + 1) + size_t(lx + 2) * ((y + 1) + size_t(ly + 2) * (z + 1))] = hasLeaf(x, y, z) ? 255 : 0;
-        }
+    forEachVoxel({lx, ly, lz}, [&](int32_t x, int32_t y, int32_t z) {
+      bool isNear = hasLeaf(x, y, z);
+      for (int32_t n = 0; isDecodedToVoxels && !isNear && n != 27; n++) {
+        isNear = hasLeaf(x + n % 3 - 1, y + n / 3 % 3 - 1, z + n / 9 - 1);
       }
-    }
+      majorant[x + size_t(lx) * (y + size_t(ly) * z)] = isNear ? 1.0f : 0.0f;
+      leaves[(x + 1) + size_t(lx + 2) * ((y + 1) + size_t(ly + 2) * (z + 1))] = hasLeaf(x, y, z) ? 255 : 0;
+    });
     for (const uint32_t leaf : isDecodedToVoxels ? leafCoords : std::vector<uint32_t>()) {
       outModel.leafList.push_back(index);
       outModel.leafList.push_back(leaf);
@@ -1917,32 +2098,18 @@ bool loadNeuralClouds(lvk::IContext* ctx,
     if (isDecodedToVoxels) {
       cloud.texDensity = createDecodedTexture(ctx, cloud.dims, kMaxLod);
     }
-    cloud.texLatent = ctx->createTexture({
-        .type = lvk::TextureType_3D,
-        .format = lvk::Format_RGBA_UN8,
-        .dimensions = {gx, gy, gz},
-        .usage = lvk::TextureUsageBits_Sampled,
-        .data = latents.data(),
-        .debugName = "Texture: cloud latents",
-    });
-    cloud.texMajorant = ctx->createTexture({
-        .type = lvk::TextureType_3D,
-        .format = lvk::Format_R_F32,
-        .dimensions = {lx, ly, lz},
-        .usage = lvk::TextureUsageBits_Sampled | lvk::TextureUsageBits_Storage,
-        .data = majorant.data(),
-        .debugName = "Texture: cloud majorant",
-    });
-    cloud.texLeaves = ctx->createTexture({
-        .type = lvk::TextureType_3D,
-        .format = lvk::Format_R_UN8,
-        .dimensions = {lx + 2, ly + 2, lz + 2},
-        .usage = lvk::TextureUsageBits_Sampled,
-        .data = leaves.data(),
-        .debugName = "Texture: cloud leaves",
-    });
+    cloud.texLatent =
+        createVolume(ctx, lvk::Format_RGBA_UN8, {gx, gy, gz}, lvk::TextureUsageBits_Sampled, latents.data(), "Texture: cloud latents");
+    cloud.texMajorant = createVolume(ctx,
+                                     lvk::Format_R_F32,
+                                     {lx, ly, lz},
+                                     lvk::TextureUsageBits_Sampled | lvk::TextureUsageBits_Storage,
+                                     majorant.data(),
+                                     "Texture: cloud majorant");
+    cloud.texLeaves = createVolume(
+        ctx, lvk::Format_R_UN8, {lx + 2, ly + 2, lz + 2}, lvk::TextureUsageBits_Sampled, leaves.data(), "Texture: cloud leaves");
     outModel.textureSize += latents.size() + majorant.size() * sizeof(float) + leaves.size();
-    createLightTextures(ctx, lightScale, cloud);
+    createLightTextures(ctx, cloud);
     outModel.network.clouds.push_back({.gx = gx, .gy = gy, .gz = gz, .latents = std::move(latents), .leaves = std::move(leafCoords)});
   }
   return true;
@@ -2000,22 +2167,31 @@ void parallelFor(uint32_t count, const Job& job) {
   }
 }
 
+// the RGBA8 texels `getTexel(corner)` returns interpolated trilinearly: `i0` the texel below, `f` the fraction past it
+template<typename GetTexel>
+void interpolateTexels(const glm::ivec3& i0, const vec3& f, const GetTexel& getTexel, float out[4]) {
+  for (uint32_t c = 0; c != 4; c++) {
+    out[c] = 0.0f;
+  }
+  for (uint32_t n = 0; n != 8; n++) {
+    const float weight = ((n & 1) ? f.x : 1.0f - f.x) * (((n >> 1) & 1) ? f.y : 1.0f - f.y) * ((n >> 2) ? f.z : 1.0f - f.z);
+    const uint8_t* texel = getTexel(i0 + glm::ivec3(n & 1, (n >> 1) & 1, n >> 2));
+    for (uint32_t c = 0; c != 4; c++) {
+      out[c] += weight * float(texel[c]) / 255.0f;
+    }
+  }
+}
+
 // `textureLod()` of a latent grid with a linear clamped sampler, `p` in nodes (a node every leaf corner)
 void sampleLatents(const NeuralNetwork::CloudData& cloud, const vec3& p, float out[4]) {
   const glm::ivec3 size = glm::ivec3(cloud.gx, cloud.gy, cloud.gz);
   const glm::ivec3 i0 = glm::clamp(glm::ivec3(glm::floor(p)), glm::ivec3(0), size - 2);
   const vec3 f = glm::clamp(p - vec3(i0), vec3(0.0f), vec3(1.0f));
-  for (uint32_t c = 0; c != 4; c++) {
-    out[c] = 0.0f;
-  }
-  for (uint32_t n = 0; n != 8; n++) {
-    const glm::ivec3 corner = i0 + glm::ivec3(n & 1, (n >> 1) & 1, n >> 2);
-    const float weight = ((n & 1) ? f.x : 1.0f - f.x) * (((n >> 1) & 1) ? f.y : 1.0f - f.y) * ((n >> 2) ? f.z : 1.0f - f.z);
-    const uint8_t* texel = &cloud.latents[(corner.x + size_t(size.x) * (corner.y + size_t(size.y) * corner.z)) * 4];
-    for (uint32_t c = 0; c != 4; c++) {
-      out[c] += weight * float(texel[c]) / 255.0f;
-    }
-  }
+  interpolateTexels(
+      i0,
+      f,
+      [&](const glm::ivec3& corner) { return &cloud.latents[(corner.x + size_t(size.x) * (corner.y + size_t(size.y) * corner.z)) * 4]; },
+      out);
 }
 
 // a mip level of the tiling detail texture, texel i centred on i
@@ -2028,18 +2204,14 @@ void sampleDetailLevel(const NeuralNetwork& network, uint32_t level, const vec3&
   const int32_t size = int32_t(network.detailSize >> level);
   const vec3 wrapped = t - glm::floor(t / float(size)) * float(size);
   const glm::ivec3 i0 = glm::min(glm::ivec3(glm::floor(wrapped)), glm::ivec3(size - 1));
-  const vec3 f = wrapped - vec3(i0);
-  for (uint32_t c = 0; c != 4; c++) {
-    out[c] = 0.0f;
-  }
-  for (uint32_t n = 0; n != 8; n++) {
-    const glm::ivec3 corner = (i0 + glm::ivec3(n & 1, (n >> 1) & 1, n >> 2)) % size;
-    const float weight = ((n & 1) ? f.x : 1.0f - f.x) * (((n >> 1) & 1) ? f.y : 1.0f - f.y) * ((n >> 2) ? f.z : 1.0f - f.z);
-    const uint8_t* texel = &network.detail[offset + (corner.x + size_t(size) * (corner.y + size_t(size) * corner.z)) * 4];
-    for (uint32_t c = 0; c != 4; c++) {
-      out[c] += weight * float(texel[c]) / 255.0f;
-    }
-  }
+  interpolateTexels(
+      i0,
+      wrapped - vec3(i0),
+      [&](const glm::ivec3& corner) {
+        const glm::ivec3 c = corner % size;
+        return &network.detail[offset + (c.x + size_t(size) * (c.y + size_t(size) * c.z)) * 4];
+      },
+      out);
 }
 
 // `textureLod()` of the detail texture with a repeating trilinear sampler, `u` in texels
@@ -2081,13 +2253,57 @@ struct DenseLayer {
   std::vector<float> biases;
 };
 
-// what the int8 network computes in float: weights rounded to their per-channel scale, biases to the scale of their
-// accumulator, outputs to `limit / 255` steps in [0, limit] (which is the ReLU too)
+// a layer as the forward pass runs it: in float (`outputStep` 0), or as the int8 network computes it in float: weights rounded
+// to their per-channel scale, biases to the scale of their accumulator, outputs to `outputStep` steps in [0, 255 steps] (which
+// is the ReLU too)
 struct FakeQuantizedLayer {
   std::vector<float> weights;
   std::vector<float> biases;
   float outputStep = 0.0f;
 };
+
+// a ReLU output, and whether the gradient passes it back (for a fake-quantized one, its clamp)
+float activate(float sum, float step, bool& outPasses) {
+  if (step <= 0.0f) {
+    outPasses = sum > 0.0f;
+    return std::max(sum, 0.0f);
+  }
+  const float steps = nearbyintf(sum / step);
+  outPasses = steps >= 0.0f && steps <= 255.0f;
+  return std::clamp(steps, 0.0f, 255.0f) * step;
+}
+
+struct MlpActivations {
+  float hidden1[64] = {};
+  float hidden2[64] = {};
+  bool passes1[64] = {};
+  bool passes2[64] = {};
+  float output = 0.0f;
+  bool passes3 = false;
+};
+
+// the 3 layers of the network on the inputs `x`
+MlpActivations runMlp(const FakeQuantizedLayer layers[3], uint32_t numInputs, uint32_t numHidden, const float* x) {
+  MlpActivations a;
+  for (uint32_t o = 0; o != numHidden; o++) {
+    float sum = layers[0].biases[o];
+    for (uint32_t i = 0; i != numInputs; i++) {
+      sum += layers[0].weights[size_t(o) * numInputs + i] * x[i];
+    }
+    a.hidden1[o] = activate(sum, layers[0].outputStep, a.passes1[o]);
+  }
+  float sum3 = layers[2].biases[0];
+  for (uint32_t o = 0; o != numHidden; o++) {
+    float sum = layers[1].biases[o];
+    for (uint32_t i = 0; i != numHidden; i++) {
+      sum += layers[1].weights[size_t(o) * numHidden + i] * a.hidden1[i];
+    }
+    a.hidden2[o] = activate(sum, layers[1].outputStep, a.passes2[o]);
+    sum3 += layers[2].weights[o] * a.hidden2[o];
+  }
+  a.output = activate(sum3, layers[2].outputStep, a.passes3);
+  return a;
+}
 
 float getWeightScale(const DenseLayer& layer, uint32_t o) {
   float maxWeight = 0.0f;
@@ -2116,31 +2332,18 @@ FakeQuantizedLayer fakeQuantize(const DenseLayer& layer, float inputStep, float 
 }
 
 // TOSA's `scale32`: `scale = multiplier * 2^-shift`, the multiplier in [2^30, 2^31)
-void quantizeMultiplier(double scale, int32_t& outMultiplier, int8_t& outShift) {
-  int exponent = 0;
-  const double mantissa = frexp(scale, &exponent);
-  int64_t multiplier = (int64_t)nearbyint(mantissa * double(1ll << 31));
-  int32_t shift = 31 - exponent;
-  if (multiplier == (1ll << 31)) {
-    multiplier /= 2;
-    shift--;
-  }
-  outMultiplier = (int32_t)multiplier;
-  outShift = (int8_t)std::clamp(shift, 2, 62);
-}
-
 // a blob `lvk::parseMlp()` reads: int8 weights, int32 biases, per-channel RESCALEs, every zero point -128
-std::vector<uint8_t> quantizeLayers(const std::vector<DenseLayer>& layers, const float* limits) {
-  std::vector<uint32_t> header = {kMlpMagic, layers.front().numInputs, (uint32_t)layers.size(), uint32_t(kMlpZeroPoint)};
-  for (const DenseLayer& layer : layers) {
-    header.insert(header.end(), {layer.numOutputs, lvk::MlpActivation_ReLU, uint32_t(kMlpZeroPoint)});
+std::vector<uint8_t> quantizeLayers(const DenseLayer* layers, uint32_t numLayers, const float* limits) {
+  std::vector<uint32_t> header = {kMlpMagic, layers[0].numInputs, numLayers, uint32_t(kMlpZeroPoint)};
+  for (uint32_t l = 0; l != numLayers; l++) {
+    header.insert(header.end(), {layers[l].numOutputs, lvk::MlpActivation_ReLU, uint32_t(kMlpZeroPoint)});
   }
   std::vector<uint8_t> blob((const uint8_t*)header.data(), (const uint8_t*)(header.data() + header.size()));
   auto append = [&blob](const void* data, size_t size) {
     blob.insert(blob.end(), (const uint8_t*)data, (const uint8_t*)data + size);
   };
   double inputScale = 1.0 / 255.0;
-  for (size_t l = 0; l != layers.size(); l++) {
+  for (uint32_t l = 0; l != numLayers; l++) {
     const DenseLayer& layer = layers[l];
     const double outputScale = double(limits[l]) / 255.0;
     std::vector<int8_t> weights(layer.weights.size());
@@ -2154,7 +2357,7 @@ std::vector<uint8_t> quantizeLayers(const std::vector<DenseLayer>& layers, const
         weights[at] = (int8_t)std::clamp(nearbyintf(layer.weights[at] / scale), -127.0f, 127.0f);
       }
       biases[o] = (int32_t)nearbyint(double(layer.biases[o]) / (inputScale * double(scale)));
-      quantizeMultiplier(inputScale * double(scale) / outputScale, multipliers[o], shifts[o]);
+      lvk::getRescaleMultiplier(inputScale * double(scale) / outputScale, multipliers[o], shifts[o]);
     }
     append(weights.data(), weights.size());
     append(biases.data(), biases.size() * sizeof(int32_t));
@@ -2167,26 +2370,13 @@ std::vector<uint8_t> quantizeLayers(const std::vector<DenseLayer>& layers, const
 
 // the integer network as the decoders run it, its output dequantized to [0, limit]
 float runMlpInt8(const lvk::Mlp& mlp, const float* inputs, float limit) {
-  int32_t values[64] = {};
-  int32_t next[64] = {};
+  int8_t values[64] = {};
   for (uint32_t i = 0; i != mlp.numInputs; i++) {
-    values[i] = std::clamp(int32_t(nearbyintf(inputs[i] * 255.0f)) + mlp.inputZeroPoint, -128, 127);
+    values[i] = (int8_t)std::clamp(int32_t(nearbyintf(inputs[i] * 255.0f)) + mlp.inputZeroPoint, -128, 127);
   }
-  int32_t inputZeroPoint = mlp.inputZeroPoint;
-  for (uint32_t l = 0; l != mlp.numLayers; l++) {
-    const lvk::MlpLayer& layer = mlp.layers[l];
-    for (uint32_t o = 0; o != layer.numOutputs; o++) {
-      int64_t acc = layer.biases[o];
-      for (uint32_t i = 0; i != layer.numInputs; i++) {
-        acc += int64_t(values[i] - inputZeroPoint) * layer.weights[size_t(o) * layer.numInputs + i];
-      }
-      const int64_t scaled = (acc * layer.multipliers[o] + (int64_t(1) << (layer.shifts[o] - 1))) >> layer.shifts[o];
-      next[o] = (int32_t)std::clamp(scaled + layer.outputZeroPoint, int64_t(-128), int64_t(127));
-    }
-    memcpy(values, next, sizeof(values));
-    inputZeroPoint = layer.outputZeroPoint;
-  }
-  return float(values[0] - inputZeroPoint) / 255.0f * limit;
+  int8_t output = 0;
+  lvk::evaluateMlp(mlp, values, &output);
+  return float(output - mlp.layers[mlp.numLayers - 1].outputZeroPoint) / 255.0f * limit;
 }
 
 // linear interpolation between the closest ranks, as `torch.quantile()`
@@ -2230,34 +2420,21 @@ std::vector<uint8_t> quantizeNeuralNetwork(const NeuralNetwork& network, float& 
   };
 
   // the float network's targets and activations, which set the ranges of the int8 ones
+  const FakeQuantizedLayer floatLayers[3] = {
+      {.weights = layers[0].weights, .biases = layers[0].biases},
+      {.weights = layers[1].weights, .biases = layers[1].biases},
+      {.weights = layers[2].weights, .biases = layers[2].biases},
+  };
   std::vector<float> targets(numSamples);
   std::vector<float> hidden1(size_t(std::min<uint32_t>(numSamples, kCalibrationLimitsSamples)) * numHidden);
   std::vector<float> hidden2(hidden1.size());
   parallelFor(numSamples / kCalibrationSamples, [&](uint32_t job) {
-    float h1[64] = {};
-    float h2[64] = {};
     for (uint32_t s = job * kCalibrationSamples; s != (job + 1) * kCalibrationSamples; s++) {
-      const float* x = &inputs[size_t(s) * numInputs];
-      for (uint32_t o = 0; o != numHidden; o++) {
-        float sum = layers[0].biases[o];
-        for (uint32_t i = 0; i != numInputs; i++) {
-          sum += layers[0].weights[size_t(o) * numInputs + i] * x[i];
-        }
-        h1[o] = std::max(sum, 0.0f);
-      }
-      float output = layers[2].biases[0];
-      for (uint32_t o = 0; o != numHidden; o++) {
-        float sum = layers[1].biases[o];
-        for (uint32_t i = 0; i != numHidden; i++) {
-          sum += layers[1].weights[size_t(o) * numHidden + i] * h1[i];
-        }
-        h2[o] = std::max(sum, 0.0f);
-        output += layers[2].weights[o] * h2[o];
-      }
-      targets[s] = std::max(output, 0.0f);
+      const MlpActivations a = runMlp(floatLayers, numInputs, numHidden, &inputs[size_t(s) * numInputs]);
+      targets[s] = a.output;
       if (s < kCalibrationLimitsSamples) {
-        memcpy(&hidden1[size_t(s) * numHidden], h1, numHidden * sizeof(float));
-        memcpy(&hidden2[size_t(s) * numHidden], h2, numHidden * sizeof(float));
+        memcpy(&hidden1[size_t(s) * numHidden], a.hidden1, numHidden * sizeof(float));
+        memcpy(&hidden2[size_t(s) * numHidden], a.hidden2, numHidden * sizeof(float));
       }
     }
   });
@@ -2307,41 +2484,16 @@ std::vector<uint8_t> quantizeNeuralNetwork(const NeuralNetwork& network, float& 
         float* gb2 = gw2 + layers[1].weights.size();
         float* gw3 = gb2 + numHidden;
         float* gb3 = gw3 + numHidden;
-        // the output of a fake-quantized layer and whether the gradient passes its clamp to [0, 255] steps
-        auto activate = [](float sum, float step, bool& outPasses) -> float {
-          const float steps = nearbyintf(sum / step);
-          outPasses = steps >= 0.0f && steps <= 255.0f;
-          return std::clamp(steps, 0.0f, 255.0f) * step;
-        };
         for (uint32_t b = batch * chunk / kQatChunks; b != batch * (chunk + 1) / kQatChunks; b++) {
           const uint32_t s = order[first + b];
           float x[64] = {};
-          float a1[64] = {};
-          float a2[64] = {};
-          bool pass1[64] = {};
-          bool pass2[64] = {};
           for (uint32_t i = 0; i != numInputs; i++) {
             x[i] = nearbyintf(std::clamp(inputs[size_t(s) * numInputs + i], 0.0f, 1.0f) * 255.0f) / 255.0f;
           }
-          for (uint32_t o = 0; o != numHidden; o++) {
-            float sum = q[0].biases[o];
-            for (uint32_t i = 0; i != numInputs; i++) {
-              sum += q[0].weights[size_t(o) * numInputs + i] * x[i];
-            }
-            a1[o] = activate(sum, q[0].outputStep, pass1[o]);
-          }
-          float sum3 = q[2].biases[0];
-          for (uint32_t o = 0; o != numHidden; o++) {
-            float sum = q[1].biases[o];
-            for (uint32_t i = 0; i != numHidden; i++) {
-              sum += q[1].weights[size_t(o) * numHidden + i] * a1[i];
-            }
-            a2[o] = activate(sum, q[1].outputStep, pass2[o]);
-            sum3 += q[2].weights[o] * a2[o];
-          }
-          bool pass3 = false;
-          const float output = activate(sum3, q[2].outputStep, pass3);
-          const float g3 = pass3 ? 2.0f * (output - targets[s]) / float(batch) : 0.0f;
+          const MlpActivations a = runMlp(q, numInputs, numHidden, x);
+          const float* a1 = a.hidden1;
+          const float* a2 = a.hidden2;
+          const float g3 = a.passes3 ? 2.0f * (a.output - targets[s]) / float(batch) : 0.0f;
           if (!g3) {
             continue;
           }
@@ -2349,7 +2501,7 @@ std::vector<uint8_t> quantizeNeuralNetwork(const NeuralNetwork& network, float& 
           float g2[64] = {};
           for (uint32_t o = 0; o != numHidden; o++) {
             gw3[o] += g3 * a2[o];
-            g2[o] = pass2[o] ? g3 * q[2].weights[o] : 0.0f;
+            g2[o] = a.passes2[o] ? g3 * q[2].weights[o] : 0.0f;
           }
           float g1[64] = {};
           for (uint32_t o = 0; o != numHidden; o++) {
@@ -2363,7 +2515,7 @@ std::vector<uint8_t> quantizeNeuralNetwork(const NeuralNetwork& network, float& 
             }
           }
           for (uint32_t o = 0; o != numHidden; o++) {
-            if (!pass1[o] || !g1[o]) {
+            if (!a.passes1[o] || !g1[o]) {
               continue;
             }
             gb1[o] += g1[o];
@@ -2391,8 +2543,7 @@ std::vector<uint8_t> quantizeNeuralNetwork(const NeuralNetwork& network, float& 
     }
   }
 
-  const std::vector<DenseLayer> trained = {layers[0], layers[1], layers[2]};
-  std::vector<uint8_t> blob = quantizeLayers(trained, limits);
+  std::vector<uint8_t> blob = quantizeLayers(layers, (uint32_t)std::size(layers), limits);
   outOutputLimit = limits[2];
 
   // how close the integer network is to the float one
@@ -2477,7 +2628,7 @@ bool loadQuantizedNetwork(const std::string& cachePath, const std::vector<uint8_
   return true;
 }
 
-bool loadCloud(const VulkanApp& app, lvk::IContext* ctx, const std::string& folder, uint32_t index, uint32_t lightScale, Cloud& outCloud) {
+bool loadCloud(const VulkanApp& app, lvk::IContext* ctx, const std::string& folder, uint32_t index, Cloud& outCloud) {
   char fileName[32];
   snprintf(fileName, sizeof(fileName), "/cloud_%02u.leaves", index + 1);
   const std::vector<uint8_t> file = app.loadFile((folder + fileName).c_str());
@@ -2505,83 +2656,34 @@ bool loadCloud(const VulkanApp& app, lvk::IContext* ctx, const std::string& fold
   const uint32_t lz = header.dimsLeaves[2];
   const lvk::Dimensions dims = {lx * kLeafSize, ly * kLeafSize, lz * kLeafSize};
   std::vector<uint16_t> density(size_t(dims.width) * dims.height * dims.depth, 0);
-  std::vector<float> leafMax(size_t(lx) * ly * lz, 0.0f);
   for (uint32_t leaf = 0; leaf != header.numLeaves; leaf++) {
     const int32_t* c = coords + 3 * leaf;
     const uint16_t* v = values + size_t(leaf) * kLeafVoxels;
-    float maxValue = 0.0f;
-    for (uint32_t x = 0; x != kLeafSize; x++) {
-      for (uint32_t y = 0; y != kLeafSize; y++) {
-        for (uint32_t z = 0; z != kLeafSize; z++) {
-          const uint16_t value = v[(x * kLeafSize + y) * kLeafSize + z];
-          density[(c[0] * kLeafSize + x) + size_t(dims.width) * ((c[1] * kLeafSize + y) + size_t(dims.height) * (c[2] * kLeafSize + z))] =
-              value;
-          maxValue = std::max(maxValue, glm::unpackHalf1x16(value));
-        }
-      }
-    }
-    leafMax[c[0] + size_t(lx) * (c[1] + size_t(ly) * c[2])] = maxValue;
-  }
-  std::vector<float> majorant(leafMax.size(), 0.0f);
-  for (int32_t z = 0; z != (int32_t)lz; z++) {
-    for (int32_t y = 0; y != (int32_t)ly; y++) {
-      for (int32_t x = 0; x != (int32_t)lx; x++) {
-        float maxValue = 0.0f;
-        for (int32_t dz = std::max(z - 1, 0); dz <= std::min(z + 1, (int32_t)lz - 1); dz++) {
-          for (int32_t dy = std::max(y - 1, 0); dy <= std::min(y + 1, (int32_t)ly - 1); dy++) {
-            for (int32_t dx = std::max(x - 1, 0); dx <= std::min(x + 1, (int32_t)lx - 1); dx++) {
-              maxValue = std::max(maxValue, leafMax[dx + size_t(lx) * (dy + size_t(ly) * dz)]);
-            }
-          }
-        }
-        majorant[x + size_t(lx) * (y + size_t(ly) * z)] = maxValue;
-      }
-    }
+    forEachVoxel({kLeafSize, kLeafSize, kLeafSize}, [&](uint32_t x, uint32_t y, uint32_t z) {
+      density[(c[0] * kLeafSize + x) + size_t(dims.width) * ((c[1] * kLeafSize + y) + size_t(dims.height) * (c[2] * kLeafSize + z))] =
+          v[(x * kLeafSize + y) * kLeafSize + z];
+    });
   }
   outCloud.dims = dims;
   outCloud.numLeaves = header.numLeaves;
-  outCloud.texDensity = ctx->createTexture({
-      .type = lvk::TextureType_3D,
-      .format = lvk::Format_R_F16,
-      .dimensions = dims,
-      .usage = lvk::TextureUsageBits_Sampled,
-      .data = density.data(),
-      .debugName = "Texture: cloud density",
-  });
-  const lvk::Dimensions coarseDims = {dims.width / kCoarseScale, dims.height / kCoarseScale, dims.depth / kCoarseScale};
+  outCloud.texDensity = createVolume(ctx, lvk::Format_R_F16, dims, lvk::TextureUsageBits_Sampled, density.data(), "Texture: cloud density");
+  const lvk::Dimensions coarseDims = dims.divide3D(kCoarseScale);
   std::vector<uint16_t> coarse(size_t(coarseDims.width) * coarseDims.height * coarseDims.depth, 0);
-  for (uint32_t z = 0; z != coarseDims.depth; z++) {
-    for (uint32_t y = 0; y != coarseDims.height; y++) {
-      for (uint32_t x = 0; x != coarseDims.width; x++) {
-        float sum = 0.0f;
-        for (uint32_t i = 0; i != kCoarseScale * kCoarseScale * kCoarseScale; i++) {
-          const uint32_t vx = x * kCoarseScale + i % kCoarseScale;
-          const uint32_t vy = y * kCoarseScale + (i / kCoarseScale) % kCoarseScale;
-          const uint32_t vz = z * kCoarseScale + i / (kCoarseScale * kCoarseScale);
-          sum += glm::unpackHalf1x16(density[vx + size_t(dims.width) * (vy + size_t(dims.height) * vz)]);
-        }
-        coarse[x + size_t(coarseDims.width) * (y + size_t(coarseDims.height) * z)] =
-            glm::packHalf1x16(sum / float(kCoarseScale * kCoarseScale * kCoarseScale));
-      }
+  forEachVoxel(coarseDims, [&](uint32_t x, uint32_t y, uint32_t z) {
+    float sum = 0.0f;
+    for (uint32_t i = 0; i != kCoarseScale * kCoarseScale * kCoarseScale; i++) {
+      const uint32_t vx = x * kCoarseScale + i % kCoarseScale;
+      const uint32_t vy = y * kCoarseScale + (i / kCoarseScale) % kCoarseScale;
+      const uint32_t vz = z * kCoarseScale + i / (kCoarseScale * kCoarseScale);
+      sum += glm::unpackHalf1x16(density[vx + size_t(dims.width) * (vy + size_t(dims.height) * vz)]);
     }
-  }
-  outCloud.texCoarse = ctx->createTexture({
-      .type = lvk::TextureType_3D,
-      .format = lvk::Format_R_F16,
-      .dimensions = coarseDims,
-      .usage = lvk::TextureUsageBits_Sampled,
-      .data = coarse.data(),
-      .debugName = "Texture: coarse cloud density",
+    coarse[x + size_t(coarseDims.width) * (y + size_t(coarseDims.height) * z)] =
+        glm::packHalf1x16(sum / float(kCoarseScale * kCoarseScale * kCoarseScale));
   });
-  outCloud.texMajorant = ctx->createTexture({
-      .type = lvk::TextureType_3D,
-      .format = lvk::Format_R_F32,
-      .dimensions = {lx, ly, lz},
-      .usage = lvk::TextureUsageBits_Sampled,
-      .data = majorant.data(),
-      .debugName = "Texture: cloud majorant",
-  });
-  createLightTextures(ctx, lightScale, outCloud);
+  outCloud.texCoarse =
+      createVolume(ctx, lvk::Format_R_F16, coarseDims, lvk::TextureUsageBits_Sampled, coarse.data(), "Texture: coarse cloud density");
+  outCloud.texMajorant = createVolume(ctx, lvk::Format_R_F32, {lx, ly, lz}, "Texture: cloud majorant");
+  createLightTextures(ctx, outCloud);
   return true;
 }
 
@@ -2610,7 +2712,7 @@ VULKAN_APP_MAIN {
   float sunAzimuth = 110.0f;
   float exposure = 0.35f;
   float lodBias = 2.0f;
-  bool isNeural = false;
+  bool isNeuralWanted = false;
   bool measureTime = false;
   bool showUI = true;
   bool isRequantized = false;
@@ -2632,7 +2734,7 @@ VULKAN_APP_MAIN {
     } else if (!strcmp(arg, "--no-ui")) {
       showUI = false;
     } else if (!strcmp(arg, "--neural")) {
-      isNeural = true;
+      isNeuralWanted = true;
     } else if (!strcmp(arg, "--requantize")) {
       isRequantized = true;
     } else if (!next) {
@@ -2640,10 +2742,10 @@ VULKAN_APP_MAIN {
     } else if (!strcmp(arg, "--inference")) {
       const char* name = argv[++i];
       inference = !strcmp(name, "graph") ? Inference_Graph : !strcmp(name, "cm") ? Inference_Cooperative : Inference_GLSL;
-      isNeural = true;
+      isNeuralWanted = true;
     } else if (!strcmp(arg, "--model")) {
       modelFile = argv[++i];
-      isNeural = true;
+      isNeuralWanted = true;
     } else if (!strcmp(arg, "--data")) {
       dataFolder = argv[++i];
     } else if (!strcmp(arg, "--mode")) {
@@ -2671,10 +2773,8 @@ VULKAN_APP_MAIN {
     }
   }
   numClouds = std::clamp(numClouds, 1, (int)kMaxClouds);
-  const bool isNeuralWanted = isNeural;
   const std::vector<uint8_t> modelData = app.loadFile(modelFile.c_str());
-  isNeural = isNeural || !modelData.empty();
-  const int lightScale = 4;
+  const bool isNeural = isNeuralWanted || !modelData.empty();
 
   lvk::IContext* ctx = app.ctx_.get();
 
@@ -2682,29 +2782,33 @@ VULKAN_APP_MAIN {
   app.positioner_.maxSpeed_ = 400.0f;
   app.positioner_.acceleration_ = 2000.0f;
 
-  const bool isGraphMissing = isNeural && inference == Inference_Graph && !(ctx->supportsTensorsARM() && ctx->supportsDataGraphARM());
-  if (isGraphMissing) {
-    LLOGW("VK_ARM_tensors and VK_ARM_data_graph are not available (configure with LVK_WITH_ML_EMULATION_LAYER=ON to emulate them)\n");
-    inference = Inference_GLSL;
-  }
+  // the voxel decoders: both are made where they run, the UI switches between them; without either the float network runs
+  const bool isDecoderWanted = isNeural && inference != Inference_GLSL;
+  const bool isGraphReady = isDecoderWanted && ctx->supportsTensorsARM() && ctx->supportsDataGraphARM();
   const lvk::CooperativeMatrixShape tile =
-      isNeural && inference == Inference_Cooperative
-          ? lvk::getCooperativeMatrixShape(*ctx, lvk::Format_R_I8, lvk::Format_R_I8, lvk::Format_R_I32, 32)
-          : lvk::CooperativeMatrixShape{};
-  const bool isCooperativeMissing = isNeural && inference == Inference_Cooperative && !tile.m;
-  if (isCooperativeMissing) {
-    LLOGW("int8 cooperative matrices (VK_KHR_cooperative_matrix) are not available: the float network runs instead\n");
-    inference = Inference_GLSL;
+      isDecoderWanted ? lvk::getCooperativeMatrixShape(*ctx, lvk::Format_R_I8, lvk::Format_R_I8, lvk::Format_R_I32, 32)
+                      : lvk::CooperativeMatrixShape{};
+  bool isCooperativeReady = tile.m != 0;
+  if (isDecoderWanted && !isGraphReady) {
+    LLOGW("VK_ARM_tensors and VK_ARM_data_graph are not available (configure with LVK_WITH_ML_EMULATION_LAYER=ON to emulate them)\n");
   }
-  const bool isCooperative = isNeural && inference == Inference_Cooperative;
-  const bool isVoxelDecode = isNeural && inference != Inference_GLSL;
+  if (isDecoderWanted && !isCooperativeReady) {
+    LLOGW("int8 cooperative matrices (VK_KHR_cooperative_matrix) are not available\n");
+  }
+  const bool isVoxelDecode = isDecoderWanted && (isGraphReady || isCooperativeReady);
+  if (isDecoderWanted && !isVoxelDecode) {
+    LLOGW("No int8 decoder runs here: the float network runs instead\n");
+  }
+  int decoder = !isVoxelDecode                 ? Inference_GLSL
+                : inference == Inference_Graph ? (isGraphReady ? Inference_Graph : Inference_Cooperative)
+                                               : (isCooperativeReady ? Inference_Cooperative : Inference_Graph);
   const bool isNeuralSampling = isNeural && !isVoxelDecode;
 
   // set 0 has the neural clouds when there is a model, else the uncompressed ones; set 1 the uncompressed ones next to decoded
   // neural ones, for the UI to switch to
   CloudSet cloudSets[2];
   NeuralModel model;
-  if (isNeural && !loadNeuralClouds(ctx, modelData, (uint32_t)numClouds, (uint32_t)lightScale, isVoxelDecode, cloudSets[0].clouds, model)) {
+  if (isNeural && !loadNeuralClouds(ctx, modelData, (uint32_t)numClouds, isVoxelDecode, cloudSets[0].clouds, model)) {
     LVK_ASSERT_MSG(false, "Cannot load the neural clouds. Run `deploy_content.py` before running this app.");
     VULKAN_APP_EXIT();
   }
@@ -2714,15 +2818,6 @@ VULKAN_APP_MAIN {
     VULKAN_APP_EXIT();
   }
 
-  auto createStorageBuffer = [ctx](size_t size, const void* data, const char* debugName) -> lvk::Holder<lvk::BufferHandle> {
-    return ctx->createBuffer({
-        .usage = lvk::BufferUsageBits_Storage,
-        .storage = lvk::StorageType_Device,
-        .size = size,
-        .data = data,
-        .debugName = debugName,
-    });
-  };
   auto makeInstance = [&](const Cloud& cloud, uint32_t texDensity, int i) -> GPUInstance {
     const lvk::Dimensions dims = cloud.dims;
     const float yaw = glm::radians(kPlacements[i].yaw);
@@ -2748,7 +2843,7 @@ VULKAN_APP_MAIN {
     GPUInstance lightInstances[kMaxClouds] = {};
     for (int i = 0; i != numClouds; i++) {
       Cloud& cloud = set.clouds[i];
-      if (!isNeuralSet && !loadCloud(app, ctx, dataFolder, (uint32_t)i, (uint32_t)lightScale, cloud)) {
+      if (!isNeuralSet && !loadCloud(app, ctx, dataFolder, (uint32_t)i, cloud)) {
         return false;
       }
       cloud.densityScale = isNeuralSet && isVoxelDecode ? model.outputLimit : 1.0f;
@@ -2760,9 +2855,10 @@ VULKAN_APP_MAIN {
     set.isNeural = isNeuralSet;
     set.isVoxelDecode = isNeuralSet && isVoxelDecode;
     set.densityMB = isNeuralSet ? double(model.textureSize) / (1024.0 * 1024.0) : set.densityMB;
-    set.bufInstances = createStorageBuffer(sizeof(set.instances), set.instances, "Buffer: cloud instances");
-    set.bufLightInstances = isNeuralSet ? lvk::Holder<lvk::BufferHandle>()
-                                        : createStorageBuffer(sizeof(lightInstances), lightInstances, "Buffer: coarse cloud instances");
+    set.bufInstances = createStorageBuffer(ctx, sizeof(set.instances), set.instances, "Buffer: cloud instances");
+    set.bufLightInstances = isNeuralSet
+                                ? lvk::Holder<lvk::BufferHandle>()
+                                : createStorageBuffer(ctx, sizeof(lightInstances), lightInstances, "Buffer: coarse cloud instances");
     return true;
   };
   if (!initCloudSet(cloudSets[0], isNeural)) {
@@ -2825,31 +2921,33 @@ VULKAN_APP_MAIN {
     }
     return text;
   };
-  auto createShaderModule = [ctx](const std::string& code, lvk::ShaderStage stage, const char* debugName) {
-    return ctx->createShaderModule({code.c_str(), stage, debugName});
-  };
 
   // the voxel decoders: int8 cooperative matrices, or a data graph between a pass packing its input and one unpacking its output
   lvk::Holder<lvk::BufferHandle> cooperativeWeights;
   lvk::Holder<lvk::BufferHandle> cooperativeParams;
-  lvk::Holder<lvk::ShaderModuleHandle> smCooperativeComp;
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineCooperative;
-  if (isCooperative) {
-    std::vector<int8_t> weights;
-    std::vector<int32_t> params;
-    uint32_t sharedMemory = 0;
-    const std::string constants = buildMlpCooperative(model.mlp, tile, kCooperativeRows, weights, params, sharedMemory);
-    if (sharedMemory > tile.maxSharedMemorySize) {
+  Program<lvk::ComputePipelineHandle> programCooperative;
+  std::vector<int8_t> weights;
+  std::vector<int32_t> params;
+  uint32_t sharedMemory = 0;
+  const std::string constants =
+      isVoxelDecode && isCooperativeReady ? buildMlpCooperative(model.mlp, tile, kCooperativeRows, weights, params, sharedMemory) : "";
+  const bool isSharedMemoryShort = sharedMemory > tile.maxSharedMemorySize;
+  if (isSharedMemoryShort) {
+    LLOGW("The integer network does not fit the cooperative matrices of this device\n");
+    isCooperativeReady = false;
+    decoder = Inference_Graph;
+    if (!isGraphReady) {
       LVK_ASSERT_MSG(false, "The integer network does not fit the cooperative matrices of this device.");
       VULKAN_APP_EXIT();
     }
-    cooperativeWeights = createStorageBuffer(weights.size(), weights.data(), "Buffer: cooperative matrix weights");
-    cooperativeParams = createStorageBuffer(sizeof(int32_t) * params.size(), params.data(), "Buffer: cooperative matrix parameters");
-    smCooperativeComp = createShaderModule(
+  }
+  if (isVoxelDecode && isCooperativeReady) {
+    cooperativeWeights = createStorageBuffer(ctx, weights.size(), weights.data(), "Buffer: cooperative matrix weights");
+    cooperativeParams = createStorageBuffer(ctx, sizeof(int32_t) * params.size(), params.data(), "Buffer: cooperative matrix parameters");
+    programCooperative = createComputeProgram(
+        ctx,
         std::string(kCodeDecodeCooperativePrefix) + getShaderCode(CLOUD_DECODE_GLSL, true) + constants + kCodeDecodeCooperativeCS,
-        lvk::Stage_Comp,
-        "Shader Module: decode cooperative (comp)");
-    pipelineCooperative = ctx->createComputePipeline({.smComp = smCooperativeComp});
+        "Program: decode cooperative");
     LLOGL("The network runs as %ux%ux%u int8 cooperative matrices\n", tile.m, tile.n, tile.k);
   }
   lvk::Holder<lvk::BufferHandle> tensorInputBuffer;
@@ -2857,11 +2955,9 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::TensorHandle> tensorInput;
   lvk::Holder<lvk::TensorHandle> tensorOutput;
   lvk::Holder<lvk::DataGraphPipelineHandle> pipelineGraph;
-  lvk::Holder<lvk::ShaderModuleHandle> smGraphPackComp;
-  lvk::Holder<lvk::ShaderModuleHandle> smGraphUnpackComp;
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineGraphPack;
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineGraphUnpack;
-  if (isVoxelDecode && !isCooperative) {
+  Program<lvk::ComputePipelineHandle> programGraphPack;
+  Program<lvk::ComputePipelineHandle> programGraphUnpack;
+  if (isVoxelDecode && isGraphReady) {
     auto tensorDesc = [](uint32_t channels) -> lvk::TensorDesc {
       return {.format = lvk::Format_R_I8, .rank = 4, .dimensions = {1, kGraphLeavesPerFrame, kLeafVoxels, channels}};
     };
@@ -2872,120 +2968,53 @@ VULKAN_APP_MAIN {
     LVK_ASSERT(result.isOk());
     pipelineGraph = lvk::createDataGraphPipelineFromMlp(*ctx, model.mlp, tensorInput, tensorOutput, "Clouds: data graph", &result);
     LVK_ASSERT(result.isOk());
-    smGraphPackComp = createShaderModule(getShaderCode(kCodeGraphPackCS, true), lvk::Stage_Comp, "Shader Module: graph pack (comp)");
-    smGraphUnpackComp = createShaderModule(getShaderCode(kCodeGraphUnpackCS, true), lvk::Stage_Comp, "Shader Module: graph unpack (comp)");
-    pipelineGraphPack = ctx->createComputePipeline({.smComp = smGraphPackComp});
-    pipelineGraphUnpack = ctx->createComputePipeline({.smComp = smGraphUnpackComp});
+    programGraphPack = createComputeProgram(ctx, getShaderCode(kCodeGraphPackCS, true), "Program: graph pack");
+    programGraphUnpack = createComputeProgram(ctx, getShaderCode(kCodeGraphUnpackCS, true), "Program: graph unpack");
   }
+  const uint64_t tensorInputAddress = tensorInputBuffer.valid() ? ctx->gpuAddress(tensorInputBuffer) : 0;
+  const uint64_t tensorOutputAddress = tensorOutputBuffer.valid() ? ctx->gpuAddress(tensorOutputBuffer) : 0;
+  const uint64_t weightsAddress = cooperativeWeights.valid() ? ctx->gpuAddress(cooperativeWeights) : 0;
+  const uint64_t paramsAddress = cooperativeParams.valid() ? ctx->gpuAddress(cooperativeParams) : 0;
 
-  // the brick cache of the real-time renderer: a brick table entry and a feedback word per cell of every cloud, two atlases of
-  // bricks, their slots and the queues of bricks to decode
-  const uint32_t numDecodedLeaves = uint32_t(model.leafCells.size());
-  BrickAtlas atlases[kBrickLods];
-  lvk::Holder<lvk::BufferHandle> bufLeafList;
-  lvk::Holder<lvk::BufferHandle> bufBricks;
-  lvk::Holder<lvk::BufferHandle> bufFeedback;
-  lvk::Holder<lvk::BufferHandle> bufLeafCells;
-  lvk::Holder<lvk::BufferHandle> bufOwners;
-  lvk::Holder<lvk::BufferHandle> bufLastUsed;
-  lvk::Holder<lvk::BufferHandle> bufFreeSlots;
-  lvk::Holder<lvk::BufferHandle> bufCandidates;
-  lvk::Holder<lvk::BufferHandle> bufQueue;
-  lvk::Holder<lvk::BufferHandle> bufAtlasStates;
-  lvk::Holder<lvk::BufferHandle> bufAtlasStatesReadback;
+  BrickCache brickCache = isVoxelDecode ? createBrickCache(ctx, model, brickSlots) : BrickCache{};
   if (isVoxelDecode) {
-    for (uint32_t lod = 0; lod != kBrickLods; lod++) {
-      BrickAtlas& atlas = atlases[lod];
-      atlas.slotsPerAxis = (uint32_t)std::clamp(brickSlots[lod], 4, 64);
-      atlas.slotSize = (kLeafSize >> lod) + 2;
-      atlas.numSlots = atlas.slotsPerAxis * atlas.slotsPerAxis * atlas.slotsPerAxis;
-      const uint32_t size = atlas.slotsPerAxis * atlas.slotSize;
-      atlas.texture = createVolume(ctx, lvk::Format_R_UN8, {size, size, size}, 1, "Texture: cloud bricks");
-    }
-    const uint32_t numSlots = atlases[0].numSlots + atlases[1].numSlots;
-    const std::vector<uint32_t> zeros(std::max(model.numCells, numSlots), 0);
-    std::vector<uint32_t> freeSlots(numSlots, 0);
-    for (uint32_t i = 0; i != numSlots; i++) {
-      freeSlots[i] = i < atlases[0].numSlots ? i : i - atlases[0].numSlots;
-    }
-    const AtlasState states[kBrickLods] = {{.freeCount = atlases[0].numSlots}, {.freeCount = atlases[1].numSlots}};
-    bufLeafList = createStorageBuffer(model.leafList.size() * sizeof(uint32_t), model.leafList.data(), "Buffer: leaves to decode");
-    bufLeafCells = createStorageBuffer(model.leafCells.size() * sizeof(uint32_t), model.leafCells.data(), "Buffer: cell of every leaf");
-    bufBricks = createStorageBuffer(model.numCells * sizeof(uint32_t), zeros.data(), "Buffer: brick of every cell");
-    bufFeedback = createStorageBuffer(model.numCells * sizeof(uint32_t), zeros.data(), "Buffer: cell feedback");
-    bufOwners = createStorageBuffer(numSlots * sizeof(uint32_t), zeros.data(), "Buffer: brick owners");
-    bufLastUsed = createStorageBuffer(numSlots * sizeof(uint32_t), zeros.data(), "Buffer: brick last use");
-    bufFreeSlots = createStorageBuffer(numSlots * sizeof(uint32_t), freeSlots.data(), "Buffer: free brick slots");
-    bufCandidates = createStorageBuffer(kBrickLods * kCacheCandidates * sizeof(uint32_t), nullptr, "Buffer: brick candidates");
-    bufQueue = createStorageBuffer(kBrickLods * kCacheQueue * 4 * sizeof(uint32_t), nullptr, "Buffer: bricks to decode");
-    bufAtlasStates = ctx->createBuffer({
-        .usage = lvk::BufferUsageBits_Storage | lvk::BufferUsageBits_Indirect,
-        .storage = lvk::StorageType_Device,
-        .size = sizeof(states),
-        .data = states,
-        .debugName = "Buffer: brick atlas states",
-    });
-    bufAtlasStatesReadback = ctx->createBuffer({
-        .usage = lvk::BufferUsageBits_Storage,
-        .storage = lvk::StorageType_HostVisible,
-        .size = sizeof(states),
-        .data = states,
-        .debugName = "Buffer: brick atlas states readback",
-    });
+    brickCache.reset(ctx);
   }
 
-  const std::string codeCache = "const uint kKeepFrames = " + std::to_string(kBrickKeepFrames) +
-                                "u;\nconst uint kCandidates = " + std::to_string(kCacheCandidates) +
-                                "u;\nconst uint kQueue = " + std::to_string(kCacheQueue) + "u;\n" + kCodeCacheCS;
   lvk::Holder<lvk::ShaderModuleHandle> smFullscreenVert =
-      createShaderModule(kCodeFullscreenVS, lvk::Stage_Vert, "Shader Module: fullscreen (vert)");
-  lvk::Holder<lvk::ShaderModuleHandle> smLightComp =
-      createShaderModule(getShaderCode(kCodeLightCS, isNeuralSampling), lvk::Stage_Comp, "Shader Module: light (comp)");
-  lvk::Holder<lvk::ShaderModuleHandle> smScatterComp = createShaderModule(
-      kCodeScatterPrefix + getShaderCode(kCodeScatterCS, isNeuralSampling), lvk::Stage_Comp, "Shader Module: scattering (comp)");
-  lvk::Holder<lvk::ShaderModuleHandle> smMajorantComp =
-      isNeural ? createShaderModule(isVoxelDecode ? kCodeMajorantDenseCS : getShaderCode(kCodeMajorantCS, true),
-                                    lvk::Stage_Comp,
-                                    "Shader Module: majorant (comp)")
-               : lvk::Holder<lvk::ShaderModuleHandle>();
-  lvk::Holder<lvk::ShaderModuleHandle> smCacheComp =
-      isVoxelDecode ? createShaderModule(codeCache, lvk::Stage_Comp, "Shader Module: brick cache (comp)")
-                    : lvk::Holder<lvk::ShaderModuleHandle>();
-  lvk::Holder<lvk::ShaderModuleHandle> smTraceFrag =
-      createShaderModule(getShaderCode(kCodeTraceFS, isNeuralSampling), lvk::Stage_Frag, "Shader Module: trace (frag)");
-  lvk::Holder<lvk::ShaderModuleHandle> smMarchFrag =
-      createShaderModule(getShaderCode(kCodeMarchFS, isNeuralSampling), lvk::Stage_Frag, "Shader Module: march (frag)");
-  lvk::Holder<lvk::ShaderModuleHandle> smMarchBricksFrag =
-      isVoxelDecode ? createShaderModule(
-                          std::string("#define CLOUD_BRICKS 1\n") + kCodeMarchFS, lvk::Stage_Frag, "Shader Module: march bricks (frag)")
-                    : lvk::Holder<lvk::ShaderModuleHandle>();
-  lvk::Holder<lvk::ShaderModuleHandle> smPresentFrag = createShaderModule(kCodePresentFS, lvk::Stage_Frag, "Shader Module: present (frag)");
-
-  auto createFullscreenPipeline = [&](lvk::ShaderModuleHandle smFrag, lvk::Format format, const char* debugName) {
-    return ctx->createRenderPipeline({
+      ctx->createShaderModule({kCodeFullscreenVS, lvk::Stage_Vert, "Shader Module: fullscreen (vert)"});
+  auto createFullscreenProgram = [&](const std::string& code, lvk::Format format, const char* debugName) {
+    lvk::Holder<lvk::ShaderModuleHandle> sm = ctx->createShaderModule({code.c_str(), lvk::Stage_Frag, debugName});
+    lvk::Holder<lvk::RenderPipelineHandle> pipeline = ctx->createRenderPipeline({
         .smVert = smFullscreenVert,
-        .smFrag = smFrag,
+        .smFrag = sm,
         .color = {{.format = format}},
         .cullMode = lvk::CullMode_None,
         .debugName = debugName,
     });
+    return Program<lvk::RenderPipelineHandle>{.sm = std::move(sm), .pipeline = std::move(pipeline)};
   };
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineLight = ctx->createComputePipeline({.smComp = smLightComp});
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineScatter = ctx->createComputePipeline({.smComp = smScatterComp});
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineMajorant = isNeural ? ctx->createComputePipeline({.smComp = smMajorantComp})
-                                                                      : lvk::Holder<lvk::ComputePipelineHandle>();
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineCache = isVoxelDecode ? ctx->createComputePipeline({.smComp = smCacheComp})
-                                                                        : lvk::Holder<lvk::ComputePipelineHandle>();
-  lvk::Holder<lvk::RenderPipelineHandle> pipelineTrace = createFullscreenPipeline(smTraceFrag, formatAccumulation, "Pipeline: trace");
-  lvk::Holder<lvk::RenderPipelineHandle> pipelineMarch = createFullscreenPipeline(smMarchFrag, formatAccumulation, "Pipeline: march");
-  lvk::Holder<lvk::RenderPipelineHandle> pipelineMarchBricks =
-      isVoxelDecode ? createFullscreenPipeline(smMarchBricksFrag, formatAccumulation, "Pipeline: march bricks")
-                    : lvk::Holder<lvk::RenderPipelineHandle>();
-  lvk::Holder<lvk::RenderPipelineHandle> pipelinePresent =
-      createFullscreenPipeline(smPresentFrag, ctx->getSwapchainFormat(), "Pipeline: present");
+  const Program<lvk::ComputePipelineHandle> programLight =
+      createComputeProgram(ctx, getShaderCode(kCodeLightCS, isNeuralSampling), "Program: light");
+  const Program<lvk::ComputePipelineHandle> programScatter =
+      createComputeProgram(ctx, kCodeScatterPrefix + getShaderCode(kCodeScatterCS, isNeuralSampling), "Program: scattering");
+  const Program<lvk::ComputePipelineHandle> programMajorant =
+      createComputeProgram(ctx, getShaderCode(kCodeMajorantCS, isNeuralSampling), "Program: majorant");
+  const Program<lvk::RenderPipelineHandle> programTrace =
+      createFullscreenProgram(getShaderCode(kCodeTraceFS, isNeuralSampling), formatAccumulation, "Program: trace");
+  const Program<lvk::RenderPipelineHandle> programMarch =
+      createFullscreenProgram(getShaderCode(kCodeMarchFS, isNeuralSampling), formatAccumulation, "Program: march");
+  const Program<lvk::RenderPipelineHandle> programMarchBricks =
+      isVoxelDecode
+          ? createFullscreenProgram(std::string("#define CLOUD_BRICKS 1\n") + kCodeMarchFS, formatAccumulation, "Program: march bricks")
+          : Program<lvk::RenderPipelineHandle>{};
+  const Program<lvk::RenderPipelineHandle> programPresent =
+      createFullscreenProgram(kCodePresentFS, ctx->getSwapchainFormat(), "Program: present");
 
   GPUStageTimer gpuTimer;
   gpuTimer.create(ctx, GPUTimestamp_NUM);
+
+  int decodedBy = decoder; // the decoder of the voxels in the frame
 
   lvk::Holder<lvk::TextureHandle> texAccumulation[2];
   uint32_t builtWidth = 0;
@@ -2995,7 +3024,267 @@ VULKAN_APP_MAIN {
   uint64_t frameIndex = 0;
   mat4 lastView = mat4(0.0f);
   vec4 lastParams = vec4(0.0f);
-  float decodedMB = 0.0f;
+  // the whole clouds of a set decoded, in MB
+  auto getDecodedMB = [numClouds](const CloudSet& set) -> float {
+    float decodedMB = 0.0f;
+    for (int i = 0; set.isVoxelDecode && i != numClouds; i++) {
+      const Cloud& cloud = set.clouds[i];
+      const int lod = std::max(cloud.lod, 0);
+      decodedMB += float(cloud.dims.width >> lod) * float(cloud.dims.height >> lod) * float(cloud.dims.depth >> lod) / (1024.0f * 1024.0f);
+    }
+    return decodedMB;
+  };
+
+  // a set's whole clouds decoded at one level of detail: the lowest one first, then the one the renderer wants, swapped in when
+  // done; its light is baked again after every change of the sun and once the voxels are in at the level they end up at
+  auto updateCloudSet = [&](CloudSet& set, vec4 sunDir, bool isRealTime) -> CloudSetProgress {
+    if (sunDir != set.lastSun) {
+      set.lastSun = sunDir;
+      set.lightCloud = 0;
+      set.scatterPass = std::min(set.scatterPass, 1u);
+    }
+    const int finalLod = set.isVoxelDecode && isRealTime ? kBaseLod : std::clamp(referenceLod, 0, (int)kMaxLod);
+    bool isDensityReady = true;
+    bool isRefining = false;
+    bool isInstancesChanged = false;
+    for (int i = 0; set.isVoxelDecode && i != numClouds; i++) {
+      Cloud& cloud = set.clouds[i];
+      if (cloud.isSwapReady) {
+        cloud.isSwapReady = false;
+        cloud.texDensity = std::move(cloud.texPending);
+        cloud.lod = cloud.pendingLod;
+        cloud.pendingLod = -1;
+        cloud.isMajorantDirty = true;
+        set.instances[i].texDensity = cloud.texDensity.index();
+        set.instances[i].rotation.z = float(1 << cloud.lod);
+        isInstancesChanged = true;
+      }
+      isDensityReady = isDensityReady && cloud.lod >= 0;
+      const int wanted = cloud.lod < 0 ? kMaxLod : finalLod;
+      if (cloud.pendingLod < 0 && wanted != cloud.lod) {
+        cloud.pendingLod = wanted;
+        cloud.pendingRow = 0;
+        cloud.texPending = createDecodedTexture(ctx, cloud.dims, wanted);
+      }
+      isRefining = isRefining || cloud.pendingLod >= 0;
+    }
+    if (isInstancesChanged) {
+      ctx->upload(set.bufInstances, set.instances, sizeof(set.instances));
+    }
+    const bool isLightUnrefined = set.isVoxelDecode && isDensityReady && !isRefining && !set.isLightRefined;
+    if (isLightUnrefined) {
+      set.isLightRefined = true;
+      set.lightCloud = 0;
+      set.scatterCloud = 0;
+      set.scatterPass = 0;
+    }
+    return {
+        .isDensityReady = isDensityReady,
+        .isRefining = isRefining,
+        .isInstancesChanged = isInstancesChanged,
+        .isLightReady = set.lightCloud == (uint32_t)numClouds,
+    };
+  };
+
+  // one pass of the decoder of the frame into `image` over the leaves `constants` lists of the clouds of `instances`: `rows`
+  // voxels, or as many as the atlas state at `stateOffset` of the brick cache says when `isIndirect`
+  auto runDecoder = [&](lvk::ICommandBuffer& buf,
+                        const DecodePushConstants& constants,
+                        lvk::BufferHandle instances,
+                        lvk::TextureHandle image,
+                        lvk::BufferHandle bufLeaves,
+                        bool isIndirect,
+                        size_t stateOffset) {
+    const bool isCooperative = decodedBy == Inference_Cooperative;
+    lvk::BufferHandle cooperativeBuffers[] = {instances, bufLeaves, brickCache.bufBricks, cooperativeWeights, cooperativeParams};
+    lvk::BufferHandle graphBuffers[] = {instances, bufLeaves, brickCache.bufBricks};
+    auto dispatch = [&](lvk::ComputePipelineHandle pipeline, bool isGraph, const lvk::Dependencies& deps) {
+      const lvk::Dimensions groups = isGraph ? lvk::Dimensions{kLeafVoxels / 64, (constants.numRows + kLeafVoxels - 1) / kLeafVoxels, 1}
+                                             : lvk::Dimensions{(constants.numRows + kCooperativeRows - 1) / kCooperativeRows, 1, 1};
+      buf.cmdBindComputePipeline(pipeline);
+      buf.cmdPushConstants(constants);
+      if (isIndirect) {
+        buf.cmdDispatchIndirect(
+            brickCache.bufStates, stateOffset + (isGraph ? offsetof(AtlasState, graph) : offsetof(AtlasState, cooperative)), deps);
+      } else {
+        buf.cmdDispatch(groups, deps);
+      }
+    };
+    if (isCooperative) {
+      dispatch(
+          programCooperative.pipeline, false, {.storageImages = {image}, .buffers = {cooperativeBuffers, std::size(cooperativeBuffers)}});
+      return;
+    }
+    lvk::TensorHandle inputs[] = {tensorInput};
+    lvk::TensorHandle outputs[] = {tensorOutput};
+    dispatch(programGraphPack.pipeline, true, {.buffers = {graphBuffers, std::size(graphBuffers)}, .tensors = {inputs, 1}});
+    buf.cmdDispatchDataGraph(pipelineGraph, inputs, outputs);
+    dispatch(programGraphUnpack.pipeline,
+             true,
+             {.storageImages = {image}, .buffers = {graphBuffers, std::size(graphBuffers)}, .tensors = {outputs, 1}});
+  };
+  // a set's whole clouds: the cooperative matrices share the per-frame budget out, the data graph takes it all
+  auto decodeClouds = [&](lvk::ICommandBuffer& buf, CloudSet& set) {
+    uint32_t decodeBudget = set.isVoxelDecode ? kGraphLeavesPerFrame * kLeafVoxels : 0;
+    for (int i = 0; decodeBudget && i != numClouds; i++) {
+      Cloud& cloud = set.clouds[i];
+      if (cloud.pendingLod < 0 || cloud.isSwapReady) {
+        continue;
+      }
+      const uint32_t perLeaf = kLeafVoxels >> (3 * cloud.pendingLod);
+      const uint32_t rows = std::min(decodeBudget, cloud.numLeaves * perLeaf - cloud.pendingRow);
+      runDecoder(buf,
+                 {
+                     .instances = ctx->gpuAddress(set.bufInstances),
+                     .leaves = ctx->gpuAddress(brickCache.bufLeafList),
+                     .tensorInput = tensorInputAddress,
+                     .tensorOutput = tensorOutputAddress,
+                     .weights = weightsAddress,
+                     .params = paramsAddress,
+                     .firstLeaf = cloud.firstLeaf + cloud.pendingRow / perLeaf,
+                     .numRows = rows,
+                     .samplerLinear = samplerClamp.index(),
+                     .lod = (uint32_t)cloud.pendingLod,
+                     .imageDensity = cloud.texPending.index(),
+                 },
+                 set.bufInstances,
+                 cloud.texPending,
+                 brickCache.bufLeafList,
+                 false,
+                 0);
+      decodeBudget = decodedBy == Inference_Cooperative ? decodeBudget - rows : 0;
+      cloud.pendingRow += rows;
+      if (cloud.pendingRow == cloud.numLeaves * perLeaf) {
+        cloud.isSwapReady = true;
+        LLOGL("Cloud %i: level of detail %i, %.2f M voxels\n", i + 1, cloud.pendingLod, double(cloud.numLeaves) * perLeaf / 1e6);
+      }
+    }
+  };
+
+  // a set's majorants, its sun shadows and its multiple scattering, a few clouds per frame
+  auto bakeLight = [&](lvk::ICommandBuffer& buf, CloudSet& set, const CloudSetProgress& setProgress, vec4 sunDir, bool isRealTime) {
+    const lvk::BufferHandle instances = set.bufInstances;
+    const lvk::BufferHandle lightInstances = set.lightInstances();
+    Cloud* const setClouds = set.clouds;
+    lvk::TextureHandle majorantTextures[kMaxClouds];
+    for (int i = 0; i != numClouds; i++) {
+      majorantTextures[i] = setClouds[i].texMajorant;
+    }
+
+    const bool isMajorantUpdated = set.isVoxelDecode || !set.isMajorantReady;
+    if (isMajorantUpdated) {
+      buf.cmdBindComputePipeline(programMajorant.pipeline);
+      for (int i = 0; i != numClouds; i++) {
+        Cloud& cloud = setClouds[i];
+        if (set.isVoxelDecode && !cloud.isMajorantDirty) {
+          continue;
+        }
+        cloud.isMajorantDirty = false;
+        buf.cmdPushConstants(MajorantPushConstants{
+            .instances = ctx->gpuAddress(instances),
+            .lightInstances = ctx->gpuAddress(lightInstances),
+            .instance = (uint32_t)i,
+            .samplerLinear = samplerClamp.index(),
+            .imageMajorant = cloud.texMajorant.index(),
+        });
+        lvk::TextureHandle texDensity[1] = {cloud.texDensity};
+        buf.cmdDispatch(
+            {(cloud.dims.width / kLeafSize + 3) / 4, (cloud.dims.height / kLeafSize + 3) / 4, (cloud.dims.depth / kLeafSize + 3) / 4},
+            {.sampledImages = {texDensity, set.isVoxelDecode ? size_t(1) : size_t(0)},
+             .storageImages = {cloud.texMajorant},
+             .buffers = {instances}});
+      }
+    }
+
+    set.isMajorantReady = set.isMajorantReady || setProgress.isDensityReady;
+
+    if (!setProgress.isLightReady && setProgress.isDensityReady) {
+      buf.cmdBindComputePipeline(programLight.pipeline);
+      for (; set.lightCloud != (uint32_t)numClouds; set.lightCloud++) {
+        const Cloud& cloud = setClouds[set.lightCloud];
+        buf.cmdPushConstants(LightPushConstants{
+            .sunDir = vec4(vec3(sunDir), 2.0f),
+            .instances = ctx->gpuAddress(lightInstances),
+            .numInstances = (uint32_t)numClouds,
+            .instance = set.lightCloud,
+            .lightScale = kLightScale,
+            .samplerLinear = samplerClamp.index(),
+            .imageLight = cloud.texLight.index(),
+        });
+        buf.cmdDispatch(
+            {(cloud.dims.width / kLightScale + 7) / 8, (cloud.dims.height / kLightScale + 7) / 8, cloud.dims.depth / kLightScale},
+            {.sampledImages = {majorantTextures, (size_t)numClouds}, .storageImages = {cloud.texLight}, .buffers = {lightInstances}});
+      }
+    }
+
+    const uint32_t numScatterClouds = set.scatterPass < kScatterSettling ? kScatterCloudsSettling : 1;
+    for (uint32_t n = 0; isRealTime && setProgress.isDensityReady && set.scatterPass != kScatterPasses && n != numScatterClouds; n++) {
+      const Cloud& cloud = setClouds[set.scatterCloud];
+      lvk::TextureHandle scatterInputs[2 * kMaxClouds];
+      lvk::TextureHandle scatterImages[kMaxClouds];
+      for (int i = 0; i != numClouds; i++) {
+        scatterInputs[i] = setClouds[i].texLight;
+        scatterInputs[numClouds + i] = setClouds[i].texMajorant;
+        scatterImages[i] = setClouds[i].texScatter;
+      }
+      buf.cmdBindComputePipeline(programScatter.pipeline);
+      buf.cmdPushConstants(ScatterPushConstants{
+          .clipRotation = vec2(1.0f, 0.0f),
+          .frame = ctx->gpuAddress(bufFrame),
+          .instance = set.scatterCloud,
+          .imageScatter = cloud.texScatter.index(),
+          .pass = set.scatterPass,
+          .numPaths = kScatterPaths,
+          .seed = (uint32_t)frameIndex,
+          .instances = ctx->gpuAddress(lightInstances),
+      });
+      buf.cmdDispatch({(cloud.dims.width / kScatterScale + 3) / 4,
+                       (cloud.dims.height / kScatterScale + 3) / 4,
+                       (cloud.dims.depth / kScatterScale + 3) / 4},
+                      {.sampledImages = {scatterInputs, 2 * (size_t)numClouds},
+                       .storageImages = {scatterImages, (size_t)numClouds},
+                       .buffers = {lightInstances}});
+      set.scatterCloud++;
+      if (set.scatterCloud == (uint32_t)numClouds) {
+        set.scatterCloud = 0;
+        set.scatterPass++;
+      }
+    }
+  };
+
+  // the brick cache plans which bricks to decode out of the marcher's feedback, then the decoder of the frame fills them in
+  auto decodeBricks = [&](lvk::ICommandBuffer& buf, lvk::BufferHandle instances, uint32_t stamp) {
+    const uint32_t decodedLods = brickCache.cmdPlan(ctx, buf, frameIndex, stamp, decodedBy == Inference_Cooperative);
+    for (uint32_t lod = 0; lod != kBrickLods; lod++) {
+      if (!(decodedLods & (1u << lod))) {
+        continue;
+      }
+      const BrickAtlas& atlas = brickCache.atlases[lod];
+      const size_t stateOffset = lod * sizeof(AtlasState);
+      runDecoder(buf,
+                 {
+                     .instances = ctx->gpuAddress(instances),
+                     .leaves = ctx->gpuAddress(brickCache.bufQueue) + lod * kCacheQueue * 4 * sizeof(uint32_t),
+                     .tensorInput = tensorInputAddress,
+                     .tensorOutput = tensorOutputAddress,
+                     .weights = weightsAddress,
+                     .params = paramsAddress,
+                     .bricks = ctx->gpuAddress(brickCache.bufBricks),
+                     .batch = ctx->gpuAddress(brickCache.bufStates) + stateOffset + offsetof(AtlasState, batchStart),
+                     .numRows = kCacheQueue,
+                     .samplerLinear = samplerClamp.index(),
+                     .lod = lod,
+                     .imageDensity = atlas.texture.index(),
+                     .slots = atlas.slotsPerAxis,
+                 },
+                 instances,
+                 atlas.texture,
+                 brickCache.bufQueue,
+                 true,
+                 stateOffset);
+    }
+    buf.cmdCopyBuffer(brickCache.bufStates, brickCache.bufStatesReadback, 0, 0, sizeof(AtlasState) * kBrickLods);
+  };
 
   const lvk::Format formatSwapchain = ctx->getSwapchainFormat();
   const bool isSwapchainSRGB = formatSwapchain == lvk::Format_BGRA_SRGB8 || formatSwapchain == lvk::Format_RGBA_SRGB8;
@@ -3007,9 +3296,6 @@ VULKAN_APP_MAIN {
     CloudSet& cloudSet = cloudSets[setIndex];
     Cloud* const clouds = cloudSet.clouds;
     const lvk::BufferHandle bufInstances = cloudSet.bufInstances;
-    const lvk::BufferHandle bufLightInstances = cloudSet.lightInstances();
-    const bool isNeural = cloudSet.isNeural;
-    const bool isVoxelDecode = cloudSet.isVoxelDecode;
 
     const lvk::Dimensions dimSwapchain = ctx->getDimensions(views[0].colorTexture);
     const lvk::SurfaceTransform surfaceTransform = ctx->getSwapchainSurfaceTransform();
@@ -3036,59 +3322,44 @@ VULKAN_APP_MAIN {
     const float azimuth = glm::radians(sunAzimuth);
     const vec4 sunDir = vec4(cosf(elevation) * sinf(azimuth), sinf(elevation), cosf(elevation) * cosf(azimuth), 0.0f);
 
-    if (sunDir != cloudSet.lastSun) {
-      cloudSet.lastSun = sunDir;
-      cloudSet.lightCloud = 0;
-      cloudSet.scatterPass = std::min(cloudSet.scatterPass, 1u);
-    }
-
     const mat4 view = app.camera_.getViewMatrix();
     const bool isRealTime = renderMode == RenderMode_RealTime;
-    const bool isLeafCache = isVoxelDecode && isRealTime;
+    const bool isLeafCache = cloudSet.isVoxelDecode && isRealTime;
+
+    // another decoder: the whole clouds are decoded again at the levels they are at, the bricks evicted, and the light baked
+    // again out of the new voxels once they are in
+    const bool isDecoderSwitched = decoder != decodedBy;
+    if (isDecoderSwitched) {
+      decodedBy = decoder;
+      cloudSets[0].isLightRefined = false;
+      for (int i = 0; i != numClouds; i++) {
+        Cloud& cloud = cloudSets[0].clouds[i];
+        const bool isDecoded = cloud.lod >= 0 && cloud.pendingLod < 0;
+        if (isDecoded) {
+          cloud.pendingLod = cloud.lod;
+          cloud.texPending = createDecodedTexture(ctx, cloud.dims, cloud.lod);
+        }
+        cloud.pendingRow = 0;
+        cloud.isSwapReady = false;
+      }
+      brickCache.reset(ctx);
+      LLOGL("The voxels are decoded by %s\n", decoder == Inference_Cooperative ? "int8 cooperative matrices" : "a data graph");
+    }
     const vec4 params = vec4(float(setIndex), float(renderMode), 0.0f, 0.0f);
 
-    // whole clouds decoded at one level of detail: the lowest one first, then the one the renderer wants, swapped in when done
-    bool isDensityReady = true;
-    bool isRefining = false;
-    bool isInstancesChanged = false;
-    decodedMB = 0.0f;
-    for (int i = 0; isVoxelDecode && i != numClouds; i++) {
-      Cloud& cloud = clouds[i];
-      if (cloud.isSwapReady) {
-        cloud.isSwapReady = false;
-        cloud.texDensity = std::move(cloud.texPending);
-        cloud.lod = cloud.pendingLod;
-        cloud.pendingLod = -1;
-        cloud.isMajorantDirty = true;
-        cloudSet.instances[i].texDensity = cloud.texDensity.index();
-        cloudSet.instances[i].rotation.z = float(1 << cloud.lod);
-        isInstancesChanged = true;
-      }
-      isDensityReady = isDensityReady && cloud.lod >= 0;
-      const int lod = std::max(cloud.lod, 0);
-      decodedMB += float(cloud.dims.width >> lod) * float(cloud.dims.height >> lod) * float(cloud.dims.depth >> lod) / (1024.0f * 1024.0f);
-      const int wanted = cloud.lod < 0 ? kMaxLod : isLeafCache ? kBaseLod : std::clamp(referenceLod, 0, (int)kMaxLod);
-      if (cloud.pendingLod < 0 && wanted != cloud.lod) {
-        cloud.pendingLod = wanted;
-        cloud.pendingRow = 0;
-        cloud.texPending = createDecodedTexture(ctx, cloud.dims, wanted);
-      }
-      isRefining = isRefining || cloud.pendingLod >= 0;
-    }
-    if (isInstancesChanged) {
-      ctx->upload(bufInstances, cloudSet.instances, sizeof(cloudSet.instances));
-    }
+    const CloudSetProgress progress = updateCloudSet(cloudSet, sunDir, isRealTime);
+
+    // the other set is decoded and lit in the background once this one is done: switching to it finds it ready
+    CloudSet& otherSet = cloudSets[1 - setIndex];
+    const bool isBaked = progress.isDensityReady && !progress.isRefining && progress.isLightReady &&
+                         (!isRealTime || cloudSet.scatterPass == kScatterPasses);
+    const bool isBackgroundBake = hasDenseSet && isBaked;
+    const CloudSetProgress otherProgress = isBackgroundBake ? updateCloudSet(otherSet, sunDir, isRealTime) : CloudSetProgress{};
+
     const uint32_t stamp = uint32_t(frameIndex) & 0x3FFFFFFF;
-    const bool isCacheActive = isLeafCache && isDensityReady && !isRefining;
-    const bool isLightUnrefined = isVoxelDecode && isDensityReady && !isRefining && !cloudSet.isLightRefined;
-    if (isLightUnrefined) {
-      cloudSet.isLightRefined = true;
-      cloudSet.lightCloud = 0;
-      cloudSet.scatterCloud = 0;
-      cloudSet.scatterPass = 0;
-    }
-    const bool isLightReady = cloudSet.lightCloud == (uint32_t)numClouds;
-    const bool isAccumulationReset = view != lastView || params != lastParams || isInstancesChanged || !isLightReady || isRealTime;
+    const bool isCacheActive = isLeafCache && progress.isDensityReady && !progress.isRefining;
+    const bool isAccumulationReset = view != lastView || params != lastParams || progress.isInstancesChanged || !progress.isLightReady ||
+                                     isRealTime;
     if (isAccumulationReset) {
       lastView = view;
       lastParams = params;
@@ -3112,8 +3383,8 @@ VULKAN_APP_MAIN {
                       expf(3.62489f - 8.29288f / (d + 5.52825f)),
                       expf(-0.599085f / (d - 0.641583f) - 0.665888f)),
         .instances = ctx->gpuAddress(bufInstances),
-        .bricks = isVoxelDecode ? ctx->gpuAddress(bufBricks) : 0,
-        .feedback = isVoxelDecode ? ctx->gpuAddress(bufFeedback) : 0,
+        .bricks = cloudSet.isVoxelDecode ? ctx->gpuAddress(brickCache.bufBricks) : 0,
+        .feedback = cloudSet.isVoxelDecode ? ctx->gpuAddress(brickCache.bufFeedback) : 0,
         .resolution = vec2(dim.width, dim.height),
         .numInstances = (uint32_t)numClouds,
         .samplerLinear = samplerClamp.index(),
@@ -3126,8 +3397,8 @@ VULKAN_APP_MAIN {
         .stepSize = stepSize,
         .pixelAngle = 2.0f * tanHalfFov / float(dim.height),
         .pixelsPerVoxel = lodBias,
-        .texAtlas = {atlases[0].texture.index(), atlases[1].texture.index()},
-        .atlasSlots = {atlases[0].slotsPerAxis, atlases[1].slotsPerAxis},
+        .texAtlas = {brickCache.atlases[0].texture.index(), brickCache.atlases[1].texture.index()},
+        .atlasSlots = {brickCache.atlases[0].slotsPerAxis, brickCache.atlases[1].slotsPerAxis},
     };
     ctx->upload(bufFrame, &frame, sizeof(frame));
 
@@ -3135,247 +3406,30 @@ VULKAN_APP_MAIN {
 
     gpuTimer.beginFrame(buf, frameIndex);
 
-    // one decoder pass into `image` over the leaves `constants` lists: `rows` voxels, or as many as the atlas state at
-    // `stateOffset` of `bufAtlasStates` says when `isIndirect`
-    auto runDecoder = [&](const DecodePushConstants& constants,
-                          lvk::TextureHandle image,
-                          lvk::BufferHandle bufLeaves,
-                          bool isIndirect,
-                          size_t stateOffset) {
-      lvk::BufferHandle cooperativeBuffers[] = {bufInstances, bufLeaves, bufBricks, cooperativeWeights, cooperativeParams};
-      lvk::BufferHandle graphBuffers[] = {bufInstances, bufLeaves, bufBricks};
-      auto dispatch = [&](lvk::ComputePipelineHandle pipeline, bool isGraph, const lvk::Dependencies& deps) {
-        const lvk::Dimensions groups = isGraph ? lvk::Dimensions{kLeafVoxels / 64, (constants.numRows + kLeafVoxels - 1) / kLeafVoxels, 1}
-                                               : lvk::Dimensions{(constants.numRows + kCooperativeRows - 1) / kCooperativeRows, 1, 1};
-        buf.cmdBindComputePipeline(pipeline);
-        buf.cmdPushConstants(constants);
-        if (isIndirect) {
-          buf.cmdDispatchIndirect(
-              bufAtlasStates, stateOffset + (isGraph ? offsetof(AtlasState, graph) : offsetof(AtlasState, cooperative)), deps);
-        } else {
-          buf.cmdDispatch(groups, deps);
-        }
-      };
-      if (isCooperative) {
-        dispatch(pipelineCooperative, false, {.storageImages = {image}, .buffers = {cooperativeBuffers, std::size(cooperativeBuffers)}});
-        return;
-      }
-      lvk::TensorHandle inputs[] = {tensorInput};
-      lvk::TensorHandle outputs[] = {tensorOutput};
-      dispatch(pipelineGraphPack, true, {.buffers = {graphBuffers, std::size(graphBuffers)}, .tensors = {inputs, 1}});
-      buf.cmdDispatchDataGraph(pipelineGraph, inputs, outputs);
-      dispatch(pipelineGraphUnpack,
-               true,
-               {.storageImages = {image}, .buffers = {graphBuffers, std::size(graphBuffers)}, .tensors = {outputs, 1}});
-    };
-    const uint64_t tensorInputAddress = isVoxelDecode && !isCooperative ? ctx->gpuAddress(tensorInputBuffer) : 0;
-    const uint64_t tensorOutputAddress = isVoxelDecode && !isCooperative ? ctx->gpuAddress(tensorOutputBuffer) : 0;
-    const uint64_t weightsAddress = isCooperative ? ctx->gpuAddress(cooperativeWeights) : 0;
-    const uint64_t paramsAddress = isCooperative ? ctx->gpuAddress(cooperativeParams) : 0;
-
-    // the whole clouds: the cooperative matrices share the per-frame budget out, the data graph takes it all
-    uint32_t decodeBudget = isVoxelDecode ? kGraphLeavesPerFrame * kLeafVoxels : 0;
-    for (int i = 0; decodeBudget && i != numClouds; i++) {
-      Cloud& cloud = clouds[i];
-      if (cloud.pendingLod < 0 || cloud.isSwapReady) {
-        continue;
-      }
-      const uint32_t perLeaf = kLeafVoxels >> (3 * cloud.pendingLod);
-      const uint32_t rows = std::min(decodeBudget, cloud.numLeaves * perLeaf - cloud.pendingRow);
-      runDecoder(
-          {
-              .instances = ctx->gpuAddress(bufInstances),
-              .leaves = ctx->gpuAddress(bufLeafList),
-              .tensorInput = tensorInputAddress,
-              .tensorOutput = tensorOutputAddress,
-              .weights = weightsAddress,
-              .params = paramsAddress,
-              .firstLeaf = cloud.firstLeaf + cloud.pendingRow / perLeaf,
-              .numRows = rows,
-              .samplerLinear = samplerClamp.index(),
-              .lod = (uint32_t)cloud.pendingLod,
-              .imageDensity = cloud.texPending.index(),
-          },
-          cloud.texPending,
-          bufLeafList,
-          false,
-          0);
-      decodeBudget = isCooperative ? decodeBudget - rows : 0;
-      cloud.pendingRow += rows;
-      if (cloud.pendingRow == cloud.numLeaves * perLeaf) {
-        cloud.isSwapReady = true;
-        LLOGL("Cloud %i: level of detail %i, %.2f M voxels\n", i + 1, cloud.pendingLod, double(cloud.numLeaves) * perLeaf / 1e6);
-      }
+    if (isBackgroundBake) {
+      decodeClouds(buf, otherSet);
+      bakeLight(buf, otherSet, otherProgress, sunDir, isRealTime);
     }
 
-    // the brick cache: five passes turn the marcher's feedback into bricks to decode, then the decoders fill them in
+    gpuTimer.timestamp(buf, GPUTimestamp_Background);
+
+    decodeClouds(buf, cloudSet);
+
     if (isCacheActive) {
-      ctx->invalidateMappedMemory(bufAtlasStatesReadback, 0, sizeof(AtlasState) * kBrickLods);
-      const AtlasState* lastStates = (const AtlasState*)ctx->getMappedPtr(bufAtlasStatesReadback);
-      // the data graph decodes one atlas per frame, and only when its queue holds bricks
-      const uint32_t graphLod = uint32_t(frameIndex % kBrickLods);
-      const bool isGraphBusy = lastStates[graphLod].batchCount || lastStates[graphLod].tail != lastStates[graphLod].head;
-      uint32_t budgets[kBrickLods] = {};
-      for (uint32_t lod = 0; lod != kBrickLods; lod++) {
-        const uint32_t perBrick = atlases[lod].slotSize * atlases[lod].slotSize * atlases[lod].slotSize;
-        const uint32_t rows = kGraphLeavesPerFrame * kLeafVoxels;
-        budgets[lod] = isCooperative ? rows / kBrickLods / perBrick : lod == graphLod && isGraphBusy ? rows / perBrick : 0;
-      }
-      lvk::BufferHandle cacheBuffers[] = {
-          bufLeafCells, bufBricks, bufFeedback, bufOwners, bufLastUsed, bufFreeSlots, bufCandidates, bufQueue, bufAtlasStates};
-      const uint32_t maxSlots = std::max(atlases[0].numSlots, atlases[1].numSlots);
-      const lvk::Dimensions groups[] = {{(numDecodedLeaves + 63) / 64, 1, 1},
-                                        {1, 1, 1},
-                                        {(maxSlots + 63) / 64, kBrickLods, 1},
-                                        {kCacheCandidates / 64, kBrickLods, 1},
-                                        {1, 1, 1}};
-      buf.cmdBindComputePipeline(pipelineCache);
-      for (uint32_t pass = 0; pass != 5; pass++) {
-        buf.cmdPushConstants(CachePushConstants{
-            .leafCells = ctx->gpuAddress(bufLeafCells),
-            .leafList = ctx->gpuAddress(bufLeafList),
-            .bricks = ctx->gpuAddress(bufBricks),
-            .feedback = ctx->gpuAddress(bufFeedback),
-            .owners = ctx->gpuAddress(bufOwners),
-            .lastUsed = ctx->gpuAddress(bufLastUsed),
-            .freeSlots = ctx->gpuAddress(bufFreeSlots),
-            .candidates = ctx->gpuAddress(bufCandidates),
-            .queue = ctx->gpuAddress(bufQueue),
-            .states = ctx->gpuAddress(bufAtlasStates),
-            .numLeaves = numDecodedLeaves,
-            .stamp = stamp,
-            .pass = pass,
-            .numSlots = {atlases[0].numSlots, atlases[1].numSlots},
-            .budget = {budgets[0], budgets[1]},
-        });
-        buf.cmdDispatch(groups[pass],
-                        {.buffers = {cacheBuffers, std::size(cacheBuffers)},
-                         .buffersSrcStages = lvk::PipelineStageFlags(lvk::PipelineStageBits_Fragment | lvk::PipelineStageBits_Compute |
-                                                                     lvk::PipelineStageBits_Transfer)});
-      }
-      for (uint32_t lod = 0; lod != kBrickLods; lod++) {
-        const bool isDecoded = isCooperative || (lod == graphLod && isGraphBusy);
-        if (!isDecoded) {
-          continue;
-        }
-        const size_t stateOffset = lod * sizeof(AtlasState);
-        runDecoder(
-            {
-                .instances = ctx->gpuAddress(bufInstances),
-                .leaves = ctx->gpuAddress(bufQueue) + lod * kCacheQueue * 4 * sizeof(uint32_t),
-                .tensorInput = tensorInputAddress,
-                .tensorOutput = tensorOutputAddress,
-                .weights = weightsAddress,
-                .params = paramsAddress,
-                .bricks = ctx->gpuAddress(bufBricks),
-                .batch = ctx->gpuAddress(bufAtlasStates) + stateOffset + offsetof(AtlasState, batchStart),
-                .numRows = kCacheQueue,
-                .samplerLinear = samplerClamp.index(),
-                .lod = lod,
-                .imageDensity = atlases[lod].texture.index(),
-                .slots = atlases[lod].slotsPerAxis,
-            },
-            atlases[lod].texture,
-            bufQueue,
-            true,
-            stateOffset);
-      }
-      buf.cmdCopyBuffer(bufAtlasStates, bufAtlasStatesReadback, 0, 0, sizeof(AtlasState) * kBrickLods);
+      decodeBricks(buf, bufInstances, stamp);
     }
 
     gpuTimer.timestamp(buf, GPUTimestamp_Decode);
 
-    lvk::TextureHandle majorantTextures[kMaxClouds];
-    for (int i = 0; i != numClouds; i++) {
-      majorantTextures[i] = clouds[i].texMajorant;
-    }
-
-    const bool isMajorantUpdated = isNeural && (isVoxelDecode || !cloudSet.isMajorantReady);
-    if (isMajorantUpdated) {
-      buf.cmdBindComputePipeline(pipelineMajorant);
-      for (int i = 0; i != numClouds; i++) {
-        Cloud& cloud = clouds[i];
-        if (isVoxelDecode && !cloud.isMajorantDirty) {
-          continue;
-        }
-        cloud.isMajorantDirty = false;
-        buf.cmdPushConstants(MajorantPushConstants{
-            .instances = ctx->gpuAddress(bufInstances),
-            .instance = (uint32_t)i,
-            .samplerLinear = samplerClamp.index(),
-            .imageMajorant = cloud.texMajorant.index(),
-        });
-        lvk::TextureHandle texDensity[1] = {cloud.texDensity};
-        buf.cmdDispatch(
-            {(cloud.dims.width / kLeafSize + 3) / 4, (cloud.dims.height / kLeafSize + 3) / 4, (cloud.dims.depth / kLeafSize + 3) / 4},
-            {.sampledImages = {texDensity, isVoxelDecode ? size_t(1) : size_t(0)},
-             .storageImages = {cloud.texMajorant},
-             .buffers = {bufInstances}});
-      }
-    }
-
-    cloudSet.isMajorantReady = cloudSet.isMajorantReady || isDensityReady;
-
-    if (!isLightReady && isDensityReady) {
-      buf.cmdBindComputePipeline(pipelineLight);
-      for (; cloudSet.lightCloud != (uint32_t)numClouds; cloudSet.lightCloud++) {
-        const Cloud& cloud = clouds[cloudSet.lightCloud];
-        buf.cmdPushConstants(LightPushConstants{
-            .sunDir = vec4(vec3(sunDir), 2.0f),
-            .instances = ctx->gpuAddress(bufLightInstances),
-            .numInstances = (uint32_t)numClouds,
-            .instance = cloudSet.lightCloud,
-            .lightScale = (uint32_t)lightScale,
-            .samplerLinear = samplerClamp.index(),
-            .imageLight = cloud.texLight.index(),
-        });
-        buf.cmdDispatch(
-            {(cloud.dims.width / lightScale + 7) / 8, (cloud.dims.height / lightScale + 7) / 8, cloud.dims.depth / lightScale},
-            {.sampledImages = {majorantTextures, (size_t)numClouds}, .storageImages = {cloud.texLight}, .buffers = {bufLightInstances}});
-      }
-    }
-
-    const uint32_t numScatterClouds = cloudSet.scatterPass < kScatterSettling ? kScatterCloudsSettling : 1;
-    for (uint32_t n = 0; isRealTime && isDensityReady && cloudSet.scatterPass != kScatterPasses && n != numScatterClouds; n++) {
-      const Cloud& cloud = clouds[cloudSet.scatterCloud];
-      lvk::TextureHandle scatterInputs[2 * kMaxClouds];
-      lvk::TextureHandle scatterImages[kMaxClouds];
-      for (int i = 0; i != numClouds; i++) {
-        scatterInputs[i] = clouds[i].texLight;
-        scatterInputs[numClouds + i] = clouds[i].texMajorant;
-        scatterImages[i] = clouds[i].texScatter;
-      }
-      buf.cmdBindComputePipeline(pipelineScatter);
-      buf.cmdPushConstants(ScatterPushConstants{
-          .clipRotation = vec2(1.0f, 0.0f),
-          .frame = ctx->gpuAddress(bufFrame),
-          .instance = cloudSet.scatterCloud,
-          .imageScatter = cloud.texScatter.index(),
-          .pass = cloudSet.scatterPass,
-          .numPaths = kScatterPaths,
-          .seed = (uint32_t)frameIndex,
-          .instances = ctx->gpuAddress(bufLightInstances),
-      });
-      buf.cmdDispatch({(cloud.dims.width / kScatterScale + 3) / 4,
-                       (cloud.dims.height / kScatterScale + 3) / 4,
-                       (cloud.dims.depth / kScatterScale + 3) / 4},
-                      {.sampledImages = {scatterInputs, 2 * (size_t)numClouds},
-                       .storageImages = {scatterImages, (size_t)numClouds},
-                       .buffers = {bufLightInstances}});
-      cloudSet.scatterCloud++;
-      if (cloudSet.scatterCloud == (uint32_t)numClouds) {
-        cloudSet.scatterCloud = 0;
-        cloudSet.scatterPass++;
-      }
-    }
+    bakeLight(buf, cloudSet, progress, sunDir, isRealTime);
 
     gpuTimer.timestamp(buf, GPUTimestamp_Light);
 
     lvk::TextureHandle sampledTextures[3 * kMaxClouds + 1 + kBrickLods];
-    lvk::BufferHandle marchBuffers[3] = {bufInstances, bufBricks, bufFeedback};
-    const size_t numSampledTextures = 3 * (size_t)numClouds + 1 + (isVoxelDecode ? (size_t)kBrickLods : 0);
-    for (int i = 0; isVoxelDecode && i != kBrickLods; i++) {
-      sampledTextures[3 * numClouds + 1 + i] = atlases[i].texture;
+    lvk::BufferHandle marchBuffers[3] = {bufInstances, brickCache.bufBricks, brickCache.bufFeedback};
+    const size_t numSampledTextures = 3 * (size_t)numClouds + 1 + (cloudSet.isVoxelDecode ? (size_t)kBrickLods : 0);
+    for (int i = 0; cloudSet.isVoxelDecode && i != kBrickLods; i++) {
+      sampledTextures[3 * numClouds + 1 + i] = brickCache.atlases[i].texture;
     }
     for (int i = 0; i != numClouds; i++) {
       sampledTextures[i] = clouds[i].texLight;
@@ -3387,11 +3441,11 @@ VULKAN_APP_MAIN {
     sampledTextures[numClouds] = texPrevious;
 
     {
-      buf.cmdBeginRendering(
-          lvk::RenderPass{.color = {{.loadOp = lvk::LoadOp_DontCare, .storeOp = lvk::StoreOp_Store}}},
-          lvk::Framebuffer{.color = {{.texture = texCurrent}}},
-          {.sampledImages = {sampledTextures, numSampledTextures}, .buffers = {marchBuffers, isVoxelDecode ? size_t(3) : size_t(1)}});
-      buf.cmdBindRenderPipeline(isLeafCache ? pipelineMarchBricks : isRealTime ? pipelineMarch : pipelineTrace);
+      buf.cmdBeginRendering(lvk::RenderPass{.color = {{.loadOp = lvk::LoadOp_DontCare, .storeOp = lvk::StoreOp_Store}}},
+                            lvk::Framebuffer{.color = {{.texture = texCurrent}}},
+                            {.sampledImages = {sampledTextures, numSampledTextures},
+                             .buffers = {marchBuffers, cloudSet.isVoxelDecode ? size_t(3) : size_t(1)}});
+      buf.cmdBindRenderPipeline(isLeafCache ? programMarchBricks.pipeline : isRealTime ? programMarch.pipeline : programTrace.pipeline);
       buf.cmdPushConstants(TracePushConstants{
           .clipRotation = vec2(1.0f, 0.0f),
           .frame = ctx->gpuAddress(bufFrame),
@@ -3407,7 +3461,7 @@ VULKAN_APP_MAIN {
     buf.cmdBeginRendering(lvk::RenderPass{.color = {{.loadOp = lvk::LoadOp_DontCare, .storeOp = lvk::StoreOp_Store}}},
                           framebuffer,
                           {.sampledImages = {texCurrent}});
-    buf.cmdBindRenderPipeline(pipelinePresent);
+    buf.cmdBindRenderPipeline(programPresent.pipeline);
     buf.cmdPushConstants(PresentPushConstants{
         .clipRotation = getClipRotation(ctx),
         .texColor = texCurrent.index(),
@@ -3426,7 +3480,7 @@ VULKAN_APP_MAIN {
       if (!isRealTime) {
         ImGui::Text("Samples per pixel: %u", sampleIndex * samplesPerFrame);
         ImGui::SliderInt("Paths per frame", &samplesPerFrame, 1, 16);
-        if (isVoxelDecode) {
+        if (cloudSet.isVoxelDecode) {
           ImGui::SliderInt("Level of detail", &referenceLod, 0, kMaxLod);
         }
       }
@@ -3436,21 +3490,27 @@ VULKAN_APP_MAIN {
       if (hasDenseSet) {
         ImGui::Checkbox("Neural compression", &useNeural);
       }
-      if (isVoxelDecode) {
-        float atlasMB = 0.0f;
-        for (const BrickAtlas& atlas : atlases) {
-          const float size = float(atlas.slotsPerAxis * atlas.slotSize);
-          atlasMB += isLeafCache ? size * size * size / (1024.0f * 1024.0f) : 0.0f;
-        }
+      if (cloudSets[0].isVoxelDecode) {
+        // each is grayed out without the extensions it runs on; switching decodes everything again
+        ImGui::SeparatorText("Decoder");
+        ImGui::BeginDisabled(!isGraphReady || !cloudSet.isVoxelDecode);
+        ImGui::RadioButton("VK_ARM_tensors + VK_ARM_data_graph", &decoder, Inference_Graph);
+        ImGui::EndDisabled();
+        ImGui::BeginDisabled(!isCooperativeReady || !cloudSet.isVoxelDecode);
+        ImGui::RadioButton("VK_KHR_cooperative_matrix", &decoder, Inference_Cooperative);
+        ImGui::EndDisabled();
+      }
+      if (cloudSet.isVoxelDecode) {
         ImGui::Text("Neural clouds: %.1f MB on the GPU from a %.2f MB file",
-                    cloudSet.densityMB + decodedMB + atlasMB,
+                    cloudSet.densityMB + getDecodedMB(cloudSet) + (isLeafCache ? brickCache.getAtlasMB() : 0.0f),
                     double(model.fileSize) / (1024.0 * 1024.0));
       } else {
-        ImGui::Text("%s clouds: %.1f MB on the GPU", isNeural ? "Neural" : "Uncompressed", cloudSet.densityMB);
+        ImGui::Text("%s clouds: %.1f MB on the GPU", cloudSet.isNeural ? "Neural" : "Uncompressed", cloudSet.densityMB);
       }
       ImGui::End();
       const GPUStageTimer::Row rows[] = {
           {"Frame", GPUTimestamp_Begin, ImVec4(1.0f, 1.0f, 1.0f, 1.0f)},
+          {"Background", GPUTimestamp_Background, ImVec4(0.6f, 0.6f, 0.6f, 1.0f)},
           {"Decode", GPUTimestamp_Decode, ImVec4(1.0f, 0.5f, 0.2f, 1.0f)},
           {"Light", GPUTimestamp_Light, ImVec4(1.0f, 0.85f, 0.3f, 1.0f)},
           {"Clouds", GPUTimestamp_Trace, ImVec4(0.4f, 0.7f, 1.0f, 1.0f)},
@@ -3470,22 +3530,23 @@ VULKAN_APP_MAIN {
     gpuTimer.endFrame(ctx);
     const bool isTimingLogged = measureTime && gpuTimer.isMeasuring && frameIndex % 100 == 0;
     if (isTimingLogged) {
-      LLOGL("GPU time, ms: frame %.2f | decode %.2f, light %.2f, clouds %.2f, present %.2f | %u spp | decoded %.1f MB\n",
+      LLOGL("GPU time, ms: frame %.2f | background %.2f, decode %.2f, light %.2f, clouds %.2f, present %.2f | %u spp | decoded %.1f MB\n",
             gpuTimer.frameTime,
+            gpuTimer.stageTime[GPUTimestamp_Background],
             gpuTimer.stageTime[GPUTimestamp_Decode],
             gpuTimer.stageTime[GPUTimestamp_Light],
             gpuTimer.stageTime[GPUTimestamp_Trace],
             gpuTimer.stageTime[GPUTimestamp_Present],
             sampleIndex * samplesPerFrame,
-            decodedMB);
+            getDecodedMB(cloudSet));
     }
     const bool isCacheLogged = measureTime && isLeafCache && frameIndex % 10 == 0;
     if (isCacheLogged) {
-      const AtlasState* states = (const AtlasState*)ctx->getMappedPtr(bufAtlasStatesReadback);
+      const AtlasState* states = brickCache.getLastStates(ctx);
       LLOGL("Bricks, frame %u: %u at level 0, %u at level 1, %u decoded, %u queued, %u dropped\n",
             (uint32_t)frameIndex,
-            atlases[0].numSlots - states[0].freeCount,
-            atlases[1].numSlots - states[1].freeCount,
+            brickCache.atlases[0].numSlots - states[0].freeCount,
+            brickCache.atlases[1].numSlots - states[1].freeCount,
             states[0].batchCount + states[1].batchCount,
             states[0].tail - states[0].head + states[1].tail - states[1].head,
             states[0].dropped + states[1].dropped);
