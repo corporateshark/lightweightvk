@@ -336,6 +336,12 @@ VulkanApp::VulkanApp(int argc, char* argv[], const VulkanAppConfig& cfg) : cfg_(
       } else {
         LLOGW("Specify a file name for `--screenshot-file <filename>`");
       }
+    } else if (!strcmp(argv[i], "--device")) {
+      if (i + 1 < argc) {
+        cfg_.contextConfig.deviceName = argv[++i];
+      } else {
+        LLOGW("Specify a part of the device name for `--device <name>`");
+      }
     } else if (!strcmp(argv[i], "--width")) {
       if (i + 1 < argc) {
         cfg_.width = (int)strtol(argv[++i], nullptr, 10);

@@ -597,6 +597,19 @@ std::unique_ptr<lvk::IContext> lvk::createVulkanContextWithSwapchain(LVKwindow* 
     return nullptr;
   }
 
+  LVK_ASSERT_MSG(selectedDevice < 0 || !cfg.deviceName, "Specify either `selectedDevice` or `ContextConfig::deviceName`, not both");
+
+  if (selectedDevice < 0 && cfg.deviceName) {
+    for (uint32_t i = 0; i != numDevices && selectedDevice < 0; i++) {
+      if (strstr(devices[i].name, cfg.deviceName)) {
+        selectedDevice = (int)i;
+      }
+    }
+    if (selectedDevice < 0) {
+      LLOGW("No physical device name contains `%s`\n", cfg.deviceName);
+    }
+  }
+
   if (selectedDevice < 0) {
     selectedDevice = [preferredDeviceType, &devices, numDevices]() -> int {
       // define device type priority order

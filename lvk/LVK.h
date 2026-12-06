@@ -1596,6 +1596,7 @@ struct ContextConfig {
   const void* pipelineCacheData = nullptr; // see IContext::getPipelineCacheData()
   size_t pipelineCacheDataSize = 0;
   uint32_t maxRayRecursionDepth = 0; // default for ray tracing pipelines (clamped to the device limit); 0 = device maximum
+  const char* deviceName = nullptr; // createVulkanContextWithSwapchain() picks the first physical device whose name contains it
   // Define preferred present modes, the first available present mode will  be used. PresentMode_FIFO is always available
   lvk::PresentMode presentModes[kMaxPresentModes] = {
 #if defined(__linux__) || defined(_M_ARM64)
