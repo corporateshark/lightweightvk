@@ -363,6 +363,7 @@ struct RayTracingPipelineState final {
   SpecializationConstantDesc specInfo_ = {};
   uint32_t maxRecursionDepth_ = 0;
   uint32_t stackSize_ = 0;
+  bool opacityMicromaps_ = false;
   const char* debugName_ = "";
 
   // non-owning, the last seen VkDescriptorSetLayout from VulkanContext::vkDSL_ (invalidate all VkPipeline objects on new layout)

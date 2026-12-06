@@ -855,6 +855,7 @@ struct RayTracingPipelineDesc final {
   SpecializationConstantDesc specInfo = {};
   uint32_t maxRecursionDepth = 0; // 0 = ContextConfig::maxRayRecursionDepth
   uint32_t stackSize = 0; // in bytes; 0 = driver default
+  bool opacityMicromaps = false; // required to trace BLASes with opacity micromaps, see `IContext::supportsOpacityMicromap()`
   const char* debugName = "";
 };
 

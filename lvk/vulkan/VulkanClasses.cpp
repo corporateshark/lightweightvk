@@ -6603,6 +6603,7 @@ VkPipeline lvk::VulkanContext::getVkPipeline(RayTracingPipelineHandle handle) {
   };
   const VkRayTracingPipelineCreateInfoKHR ciRayTracingPipeline = {
       .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
+      .flags = rtps->opacityMicromaps_ ? VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_KHR : 0u,
       .stageCount = numShaderStages,
       .pStages = ciShaderStages.data(),
       .groupCount = numShaderGroups,
@@ -6765,6 +6766,11 @@ lvk::Holder<lvk::RayTracingPipelineHandle> lvk::VulkanContext::createRayTracingP
     return {};
   }
 
+  if (desc.opacityMicromaps && !LVK_VERIFY(has_KHR_opacity_micromap_)) {
+    Result::setResult(outResult, Result(Result::Code::RuntimeError, "VK_KHR_opacity_micromap is not enabled"));
+    return {};
+  }
+
   RayTracingPipelineState rtps = {
       .smRayGen_ = {desc.smRayGen.cbegin(), desc.smRayGen.cend()},
       .smMiss_ = {desc.smMiss.cbegin(), desc.smMiss.cend()},
@@ -6773,6 +6779,7 @@ lvk::Holder<lvk::RayTracingPipelineHandle> lvk::VulkanContext::createRayTracingP
       .specInfo_ = desc.specInfo,
       .maxRecursionDepth_ = desc.maxRecursionDepth,
       .stackSize_ = desc.stackSize,
+      .opacityMicromaps_ = desc.opacityMicromaps,
       .debugName_ = desc.debugName,
   };
 
