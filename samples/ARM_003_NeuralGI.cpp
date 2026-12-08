@@ -3740,7 +3740,7 @@ VULKAN_APP_MAIN {
       }
       ImGui::Begin("Neural Light Grid", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
       if (!nlgReady) {
-        ImGui::TextDisabled(hasRayQuery ? "the generator is not available" : "ray queries are not available");
+        ImGui::TextDisabled(hasRayQuery ? "The generator is not available" : "VK_KHR_ray_query is not available");
       }
       ImGui::SeparatorText("Generator");
       // each is grayed out without what it runs on; the probes are baked again with the new one
@@ -3758,8 +3758,8 @@ VULKAN_APP_MAIN {
       ImGui::Checkbox("Enable GI", &showGI);
       ImGui::Checkbox("Enable textures", &showTextures);
       ImGui::Separator();
-      ImGui::SliderFloat("Sun Elevation", &sunElevation, 10.0f, 85.0f, "%.0f deg");
-      ImGui::SliderFloat("Sun Azimuth", &sunAzimuth, 0.0f, 360.0f, "%.0f deg");
+      ImGui::SliderFloat("Sun elevation", &sunElevation, 10.0f, 85.0f, "%.0f deg");
+      ImGui::SliderFloat("Sun azimuth", &sunAzimuth, 0.0f, 360.0f, "%.0f deg");
       ImGui::Separator();
       ImGui::Checkbox("Auto exposure", &autoExposure);
       if (autoExposure) {
@@ -3776,7 +3776,6 @@ VULKAN_APP_MAIN {
                       std::min<uint32_t>(nlgUpdates / numProbes + 1, kNlgConvergePasses),
                       kNlgConvergePasses,
                       std::min(nlgBudget, numProbes));
-          ImGui::Text("          %u rays at each of %u points", kBakeRays, kBakePoints);
         }
       }
       ImGui::End();

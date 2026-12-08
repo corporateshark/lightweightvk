@@ -2718,27 +2718,17 @@ VULKAN_APP_MAIN {
         ImGui::Text("Space - reset camera");
         ImGui::Text("N - toggle NSS, R - reset history, F - full-resolution scene");
         ImGui::Separator();
-        char modes[RenderMode_NUM_MODES][64] = {};
-        snprintf(modes[RenderMode_FullResolution], sizeof(modes[0]) - 1, "Full-resolution (%ux%u)", kOutputWidth, kOutputHeight);
-        snprintf(modes[RenderMode_HalfResolution], sizeof(modes[0]) - 1, "Half-resolution (%ux%u)", kRenderWidth, kRenderHeight);
-        snprintf(modes[RenderMode_HalfResolutionNSS],
-                 sizeof(modes[0]) - 1,
-                 "Half-resolution + NSS (%ux%u -> %ux%u)",
-                 kRenderWidth,
-                 kRenderHeight,
-                 kOutputWidth,
-                 kOutputHeight);
-        const char* items[RenderMode_NUM_MODES] = {modes[0], modes[1], modes[2]};
+        const char* items[RenderMode_NUM_MODES] = {"Full resolution", "Half resolution", "Half resolution + NSS"};
         const int numItems = nss_.supported ? RenderMode_NUM_MODES : RenderMode_NUM_MODES - 1;
-        // wide enough for the longest mode
-        float itemsWidth = 0.0f;
-        for (const char* item : items) {
-          itemsWidth = std::max(itemsWidth, ImGui::CalcTextSize(item).x);
-        }
-        ImGui::SetNextItemWidth(itemsWidth + 2.0f * ImGui::GetStyle().FramePadding.x + ImGui::GetFrameHeight());
         if (ImGui::Combo("Rendering", &renderMode_, items, numItems)) {
           nss_.resetHistory = true;
         }
+        const bool isFullResolution = renderMode_ == RenderMode_FullResolution;
+        ImGui::Text("Rendering %ux%u, presenting %ux%u",
+                    isFullResolution ? kOutputWidth : kRenderWidth,
+                    isFullResolution ? kOutputHeight : kRenderHeight,
+                    kOutputWidth,
+                    kOutputHeight);
         // the network on either, each grayed out without the extensions it runs on
         const float indentSize = 16.0f;
         ImGui::Indent(indentSize);

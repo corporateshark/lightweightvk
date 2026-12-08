@@ -3484,8 +3484,8 @@ VULKAN_APP_MAIN {
           ImGui::SliderInt("Level of detail", &referenceLod, 0, kMaxLod);
         }
       }
-      ImGui::SliderFloat("Sun elevation", &sunElevation, 0.5f, 90.0f, "%.1f");
-      ImGui::SliderFloat("Sun azimuth", &sunAzimuth, 0.0f, 360.0f, "%.1f");
+      ImGui::SliderFloat("Sun elevation", &sunElevation, 0.5f, 90.0f, "%.1f deg");
+      ImGui::SliderFloat("Sun azimuth", &sunAzimuth, 0.0f, 360.0f, "%.1f deg");
       ImGui::SliderFloat("Exposure", &exposure, 0.01f, 4.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
       if (hasDenseSet) {
         ImGui::Checkbox("Neural compression", &useNeural);

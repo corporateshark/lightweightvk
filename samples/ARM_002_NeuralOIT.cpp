@@ -1421,9 +1421,32 @@ VULKAN_APP_MAIN {
     app.imgui_->beginFrame(framebuffer);
     drawMaterialTexturesLoadingProgress();
     ImGui::Begin("Order-independent transparency", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+    const float indentSize = 2.0f * ImGui::GetFontSize();
+    const float indentedItemWidth = ImGui::CalcItemWidth() - indentSize; // keeps the labels aligned with the unindented ones
+    ImGui::SliderFloat("Scene alpha", &alpha, 0.0f, 1.0f);
     ImGui::SeparatorText("Technique");
     ImGui::RadioButton("A-buffer", &technique, Technique_ABuffer);
+    ImGui::Indent(indentSize);
+    ImGui::PushItemWidth(indentedItemWidth);
+    ImGui::BeginDisabled(technique != Technique_ABuffer && !compare);
+    ImGui::SliderInt("Layers", &numLayers, 1, kMaxOitLayers);
+    ImGui::Checkbox("Tail blending", &tailBlend);
+    ImGui::Text("A-buffer: %.1f of %.1f MB",
+                double(getKeysSize(viewSize, (uint32_t)numLayers)) / (1024.0 * 1024.0),
+                double(getKeysSize(viewSize, kMaxOitLayers)) / (1024.0 * 1024.0));
+    ImGui::EndDisabled();
+    ImGui::PopItemWidth();
+    ImGui::Unindent(indentSize);
+    ImGui::Separator();
     ImGui::RadioButton("Weighted blended", &technique, Technique_WeightedBlended);
+    ImGui::Indent(indentSize);
+    ImGui::PushItemWidth(indentedItemWidth);
+    ImGui::BeginDisabled(technique != Technique_WeightedBlended);
+    ImGui::SliderFloat("Weight distance", &weightDistance, 1.0f, 500.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+    ImGui::EndDisabled();
+    ImGui::PopItemWidth();
+    ImGui::Unindent(indentSize);
+    ImGui::Separator();
     // each DFAOIT is grayed out without the extensions it runs on
     ImGui::BeginDisabled(!graphReady);
     ImGui::RadioButton("DFAOIT (VK_ARM_tensors + VK_ARM_data_graph)", &technique, Technique_DFAOIT);
@@ -1431,16 +1454,7 @@ VULKAN_APP_MAIN {
     ImGui::BeginDisabled(!cooperativeReady);
     ImGui::RadioButton("DFAOIT (VK_KHR_cooperative_matrix)", &technique, Technique_DFAOITCooperative);
     ImGui::EndDisabled();
-    ImGui::SliderFloat("Alpha", &alpha, 0.0f, 1.0f);
-    if (technique == Technique_WeightedBlended) {
-      ImGui::SeparatorText("Weighted blended");
-      ImGui::SliderFloat("Weight distance", &weightDistance, 1.0f, 500.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
-    }
-    ImGui::SeparatorText("A-buffer");
-    ImGui::SliderInt("Layers", &numLayers, 1, kMaxOitLayers);
-    ImGui::Checkbox("Tail blending", &tailBlend);
-    ImGui::Text("A-buffer: %.1f MB", double(getKeysSize(viewSize, kMaxOitLayers)) / (1024.0 * 1024.0));
-    ImGui::SeparatorText("Quality");
+    ImGui::SeparatorText("Reference");
     ImGui::Checkbox("Compare with the A-buffer", &compare);
     if (measureError) {
       ImGui::Checkbox("Show the difference", &showDifference);
