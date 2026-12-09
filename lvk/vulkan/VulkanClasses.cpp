@@ -1420,17 +1420,29 @@ lvk::VulkanSwapchain::VulkanSwapchain(VulkanContext& ctx, uint32_t width, uint32
   width_ = width = std::min(width, caps.surfaceCapabilities.maxImageExtent.width);
   height_ = height = std::min(height, caps.surfaceCapabilities.maxImageExtent.height);
 
-  auto chooseUsageFlags = [](const VkSurfaceCapabilitiesKHR& caps, const VkFormatProperties& props) -> VkImageUsageFlags {
-    VkImageUsageFlags usageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  auto chooseUsageFlags =
+      [](TextureUsageFlags usage, const VkSurfaceCapabilitiesKHR& caps, const VkFormatProperties& props) -> VkImageUsageFlags {
+    LVK_ASSERT_MSG(!(usage & ~(TextureUsageBits_Sampled | TextureUsageBits_Storage | TextureUsageBits_Attachment |
+                               TextureUsageBits_InputAttachment)),
+                   "Unsupported swapchain usage");
 
-    const bool isStorageSupported = (caps.supportedUsageFlags & VK_IMAGE_USAGE_STORAGE_BIT) > 0;
-    const bool isTilingOptimalSupported = (props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) > 0;
+    const VkImageUsageFlags sampled = (usage & TextureUsageBits_Sampled) ? VK_IMAGE_USAGE_SAMPLED_BIT : 0;
+    const VkImageUsageFlags storage = (usage & TextureUsageBits_Storage) ? VK_IMAGE_USAGE_STORAGE_BIT : 0;
+    const VkImageUsageFlags attachment = (usage & TextureUsageBits_Attachment) ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0;
+    const VkImageUsageFlags inputAttachment = (usage & TextureUsageBits_InputAttachment) ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0;
+    const VkImageUsageFlags requested =
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | sampled | storage | attachment | inputAttachment;
 
-    if (isStorageSupported && isTilingOptimalSupported) {
-      usageFlags |= VK_IMAGE_USAGE_STORAGE_BIT;
+    const VkFormatFeatureFlags features = props.optimalTilingFeatures;
+    const VkImageUsageFlags unsupportedByFormat = ((features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) ? 0 : VK_IMAGE_USAGE_SAMPLED_BIT) |
+                                                  ((features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) ? 0 : VK_IMAGE_USAGE_STORAGE_BIT);
+    const VkImageUsageFlags supported = requested & caps.supportedUsageFlags & ~unsupportedByFormat;
+
+    if (requested != supported) {
+      LLOGW("Swapchain image usage flags 0x%x are not supported and were dropped\n", requested & ~supported);
     }
 
-    return usageFlags;
+    return supported;
   };
 
   currentPresentMode_ = chooseSwapPresentMode(ctx.devicePresentModes_);
@@ -1485,7 +1497,7 @@ lvk::VulkanSwapchain::VulkanSwapchain(VulkanContext& ctx, uint32_t width, uint32
     (void)LVK_VERIFY(setCurrentPresentMode(currentPresentMode_));
   }
 
-  const VkImageUsageFlags usageFlags = chooseUsageFlags(caps.surfaceCapabilities, props.formatProperties);
+  const VkImageUsageFlags usageFlags = chooseUsageFlags(ctx.config_.swapchainUsageFlags, caps.surfaceCapabilities, props.formatProperties);
   const bool isCompositeAlphaOpaqueSupported =
       (ctx.deviceSurfaceCaps_.surfaceCapabilities.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) != 0;
 

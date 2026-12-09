@@ -1594,6 +1594,7 @@ struct ContextConfig {
   bool generateSPIRVDebugInfo = true;
   lvk::ColorSpace swapchainRequestedColorSpace = lvk::ColorSpace_SRGB_NONLINEAR;
   bool swapchainUseSurfacePreTransform = false; // apps should rotate their own output based on getSwapchainSurfaceTransform()
+  TextureUsageFlags swapchainUsageFlags = TextureUsageBits_Attachment;
   // owned by the application - should be alive until createVulkanContextWithSwapchain() returns
   const void* pipelineCacheData = nullptr; // see IContext::getPipelineCacheData()
   size_t pipelineCacheDataSize = 0;
