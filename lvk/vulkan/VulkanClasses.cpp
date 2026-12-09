@@ -8497,7 +8497,7 @@ void lvk::VulkanContext::getBuildInfoOpacityMicromap(const AccelStructDesc& desc
   outUsageCounts.clear();
   outUsageCounts.reserve(desc.micromapNumUsageCounts);
 
-  uint64_t numTriangles = 0;
+  [[maybe_unused]] uint64_t numTriangles = 0;
 
   for (uint32_t i = 0; i != desc.micromapNumUsageCounts; i++) {
     const OpacityMicromapUsage& usage = desc.micromapUsageCounts[i];
