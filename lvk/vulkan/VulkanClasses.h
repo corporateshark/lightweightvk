@@ -189,7 +189,7 @@ class VulkanImmediateCommands final {
  public:
   // the maximum number of command buffers which can similtaneously exist in the system; when we run out of buffers, we stall and wait until
   // an existing buffer becomes available
-  static constexpr uint32_t kMaxCommandBuffers = 64;
+  enum { kMaxCommandBuffers = 64 };
 
   VulkanImmediateCommands(VkDevice device, uint32_t queueFamilyIndex, bool has_EXT_device_fault, const char* debugName);
   ~VulkanImmediateCommands();
