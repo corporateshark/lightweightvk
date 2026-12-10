@@ -37,6 +37,19 @@ else()
   set(SPIRV_SKIP_TESTS        ON  CACHE BOOL "")
   set(SPIRV_SKIP_EXECUTABLES  ON  CACHE BOOL "")
   set(SPIRV_WERROR            OFF CACHE BOOL "")
+  # cmake-format: on
+  # SPIRV-Tools and glslang are optimized in Debug builds too: a subdirectory takes `CMAKE_<LANG>_FLAGS_DEBUG` when it is added,
+  # so they get these and LVK keeps its own; the runtime library and the iterator debug level stay the same so that they link
+  set(LVK_SAVED_C_FLAGS_DEBUG   "${CMAKE_C_FLAGS_DEBUG}")
+  set(LVK_SAVED_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
+  if(MSVC)
+    set(CMAKE_C_FLAGS_DEBUG   "/O2 /Ob2") # without `/RTC1`, which is incompatible with `/O2`
+    set(CMAKE_CXX_FLAGS_DEBUG "/O2 /Ob2")
+  else()
+    set(CMAKE_C_FLAGS_DEBUG   "-O2 -g")
+    set(CMAKE_CXX_FLAGS_DEBUG "-O2 -g")
+  endif()
+  # cmake-format: off
   add_subdirectory(${LVK_ROOT_DIR}/third-party/deps/src/SPIRV-Headers "SPIRV-Headers")
   add_subdirectory(${LVK_ROOT_DIR}/third-party/deps/src/SPIRV-Tools   "SPIRV-Tools")
   foreach(t IN ITEMS
@@ -77,6 +90,8 @@ else()
   set(ENABLE_SPVREMAPPER      OFF CACHE BOOL "")
   set(SKIP_GLSLANG_INSTALL    ON  CACHE BOOL "")
   add_subdirectory(${LVK_ROOT_DIR}/third-party/deps/src/glslang "glslang")
+  set(CMAKE_C_FLAGS_DEBUG   "${LVK_SAVED_C_FLAGS_DEBUG}")
+  set(CMAKE_CXX_FLAGS_DEBUG "${LVK_SAVED_CXX_FLAGS_DEBUG}")
   lvk_set_folder(GenericCodeGen     "third-party/glslang")
   lvk_set_folder(glslang            "third-party/glslang")
   lvk_set_folder(MachineIndependent "third-party/glslang")
