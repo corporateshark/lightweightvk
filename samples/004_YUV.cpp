@@ -77,6 +77,7 @@ struct YUVFormatDemo {
   lvk::Format format;
   lvk::Holder<lvk::TextureHandle> texture;
   lvk::Holder<lvk::RenderPipelineHandle> renderPipelineState;
+  lvk::Holder<lvk::TextureHandle> planes[3]; // views of the individual planes: Y and UV (NV12) or Y, U and V (420p)
 };
 
 struct Resources {
@@ -115,6 +116,21 @@ void createDemo(VulkanApp& app, const char* name, lvk::Format format, const char
 
   const uint32_t textureId = texture.index();
 
+  // a plane view samples the plane with its own format (R8 or RG8) and without the Y'CbCr conversion
+  lvk::Holder<lvk::TextureHandle> planes[3];
+  for (uint32_t p = 0; p != lvk::getNumImagePlanes(format); p++) {
+    const bool isSingleChannel = !(format == lvk::Format_YUV_NV12 && p == 1);
+    const lvk::ComponentMapping grayscale = {.r = lvk::Swizzle_R, .g = lvk::Swizzle_R, .b = lvk::Swizzle_R, .a = lvk::Swizzle_1};
+    char debugName[256] = {0};
+    (void)snprintf(debugName, sizeof(debugName) - 1, "%s (plane %u)", name, p);
+    planes[p] = ctx->createTextureView(texture,
+                                       {
+                                           .components = isSingleChannel ? grayscale : lvk::ComponentMapping{},
+                                           .aspect = lvk::TextureAspect(lvk::TextureAspect_Plane0 + p),
+                                       },
+                                       debugName);
+  }
+
   res_.demos.push_back({
       .name = name,
       .format = format,
@@ -127,6 +143,7 @@ void createDemo(VulkanApp& app, const char* name, lvk::Format format, const char
           .color = {{.format = ctx->getSwapchainFormat()}},
           .debugName = name,
       }),
+      .planes = {std::move(planes[0]), std::move(planes[1]), std::move(planes[2])},
   });
 }
 
@@ -153,7 +170,7 @@ VULKAN_APP_MAIN {
 #if !defined(ANDROID)
 #if LVK_WITH_GLFW
   app.addMouseButtonCallback([](auto* window, int button, int action, int mods) {
-    if (action == GLFW_PRESS && !res_.demos.empty()) {
+    if (action == GLFW_PRESS && !res_.demos.empty() && !ImGui::GetIO().WantCaptureMouse) {
       currentDemo_ = (currentDemo_ + 1) % res_.demos.size();
     }
   });
@@ -171,7 +188,7 @@ VULKAN_APP_MAIN {
   });
 #elif LVK_WITH_SDL3
   app.addMouseButtonCallback([](auto* window, SDL_MouseButtonEvent* event) {
-    if (event->down && !res_.demos.empty()) {
+    if (event->down && !res_.demos.empty() && !ImGui::GetIO().WantCaptureMouse) {
       currentDemo_ = (currentDemo_ + 1) % res_.demos.size();
     }
   });
@@ -220,6 +237,29 @@ VULKAN_APP_MAIN {
         ImGui::Begin("##FormatYUV", nullptr, flags);
         ImGui::Text("%s", demo.name);
         ImGui::Text("Press any key to change");
+        ImGui::End();
+        ImGui::SetNextWindowPos({15.0f, 90.0f}, ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Planes", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+          const uint32_t numPlanes = lvk::getNumImagePlanes(demo.format);
+          uint32_t heightPlanes = 0;
+          for (uint32_t p = 0; p != numPlanes; p++) {
+            heightPlanes += ctx->getDimensions(demo.planes[p]).height;
+          }
+          // the Y plane takes at most 1/4 of the screen width and all planes together at most 1/2 of its height
+          const ImVec2 displaySize = ImGui::GetIO().DisplaySize;
+          const float scaleX = 0.25f * displaySize.x / ctx->getDimensions(demo.planes[0]).width;
+          const float scaleY = 0.5f * displaySize.y / heightPlanes;
+          const float scale = glm::min(glm::min(scaleX, scaleY), 0.5f);
+          for (uint32_t p = 0; p != numPlanes; p++) {
+            const char* planeName = p == 0 ? "Y" : numPlanes == 2 ? "UV" : p == 1 ? "U" : "V";
+            const lvk::Dimensions dim = ctx->getDimensions(demo.planes[p]);
+            if (p) {
+              ImGui::Separator();
+            }
+            ImGui::Text("Plane %u: %s (%ux%u)", p, planeName, dim.width, dim.height);
+            ImGui::Image(demo.planes[p].index(), ImVec2(scale * dim.width, scale * dim.height));
+          }
+        }
         ImGui::End();
         app.drawFPS();
         app.imgui_->endFrame(buffer);
