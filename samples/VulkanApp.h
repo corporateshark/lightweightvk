@@ -171,9 +171,11 @@ class VulkanApp {
   int height_ = 0;
 #if defined(ANDROID)
   android_app* androidApp_ = nullptr;
-  bool imguiCapturedTouch_ = false;
-  bool imguiLastPressedLeft_ = false;
-  bool imguiClearMouseNextFrame_ = false;
+  int32_t imguiPointerId_ = -1; // the touch ImGui gets as its mouse
+  int32_t cameraPointerId_ = -1; // the touch rotating the camera
+  vec2 imguiPointerPos_ = vec2(0.0f);
+  bool cameraTouchStarted_ = false;
+  bool touchReleased_ = false; // a touch outside ImGui windows has ended
   std::unique_ptr<TarFileReader> tarReader_;
   std::string tarBasePath_;
   std::string pipelineCacheFile_; // in the internal storage: the driver compiles a pipeline on the first run only

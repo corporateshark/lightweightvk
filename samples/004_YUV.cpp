@@ -210,7 +210,7 @@ VULKAN_APP_MAIN {
   app.run([&](ldr::Span<const RenderView> views, float deltaSeconds) {
 #if defined(ANDROID)
     // cycle through demos on touch release
-    if (app.imguiClearMouseNextFrame_ && !res_.demos.empty()) {
+    if (app.touchReleased_ && !res_.demos.empty()) {
       currentDemo_ = (currentDemo_ + 1) % res_.demos.size();
     }
 #endif // ANDROID

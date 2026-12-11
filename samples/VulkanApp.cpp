@@ -225,61 +225,55 @@ static void handle_cmd(android_app* androidApp, int32_t cmd) {
 static int32_t handle_input(android_app* androidApp, AInputEvent* event) {
   VulkanApp* app = (VulkanApp*)androidApp->userData;
 
-  if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION) {
-    int32_t action = AMotionEvent_getAction(event);
-    int32_t actionMasked = action & AMOTION_EVENT_ACTION_MASK;
+  if (AInputEvent_getType(event) != AINPUT_EVENT_TYPE_MOTION) {
+    return 0;
+  }
 
-    float x = AMotionEvent_getX(event, 0);
-    float y = AMotionEvent_getY(event, 0);
+  const int32_t action = AMotionEvent_getAction(event);
+  const int32_t actionMasked = action & AMOTION_EVENT_ACTION_MASK;
+  const size_t actionIndex = (action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
 
-    // Store both normalized [0,1] and pixel coordinates
-    float normalizedX = x / (app->width_ * app->cfg_.framebufferScalar);
-    float normalizedY = 1.0f - (y / (app->height_ * app->cfg_.framebufferScalar));
+  // queued input events reach ImGui one per frame, so it sees even a tap that ends before the next frame
+  ImGuiIO& io = ImGui::GetIO();
 
-    // Update ImGui
-    ImGuiIO& io = ImGui::GetIO();
+  // touches are told apart by their pointer ids: the indices change whenever another finger goes up
+  for (size_t i = 0; i != AMotionEvent_getPointerCount(event); i++) {
+    const int32_t id = AMotionEvent_getPointerId(event, i);
+    const float x = AMotionEvent_getX(event, i) / app->cfg_.framebufferScalar;
+    const float y = AMotionEvent_getY(event, i) / app->cfg_.framebufferScalar;
+    const vec2 pos = vec2(x / app->width_, 1.0f - y / app->height_);
+    const bool isDown = i == actionIndex && (actionMasked == AMOTION_EVENT_ACTION_DOWN || actionMasked == AMOTION_EVENT_ACTION_POINTER_DOWN);
+    const bool isUp = (i == actionIndex && (actionMasked == AMOTION_EVENT_ACTION_UP || actionMasked == AMOTION_EVENT_ACTION_POINTER_UP)) ||
+                      actionMasked == AMOTION_EVENT_ACTION_CANCEL;
 
-    switch (actionMasked) {
-    case AMOTION_EVENT_ACTION_DOWN:
-      // Update position BEFORE setting mouse down for proper hit testing
-      io.MousePos = ImVec2(x / app->cfg_.framebufferScalar, y / app->cfg_.framebufferScalar);
-      io.MouseDown[0] = true;
-
-      // Always update position
-      app->mouseState_.pos.x = normalizedX;
-      app->mouseState_.pos.y = normalizedY;
-
-      // Check if touch started on ImGui window AFTER updating both position and down state
-      app->imguiCapturedTouch_ = io.WantCaptureMouse;
-
-      // Set pressedLeft immediately if not captured
-      if (!app->imguiCapturedTouch_) {
-        app->mouseState_.pressedLeft = true;
+    // a new touch goes to ImGui, which run() takes it away from if it misses ImGui windows; another one meanwhile goes to the camera
+    if (isDown && app->imguiPointerId_ < 0) {
+      app->imguiPointerId_ = id;
+    } else if (isDown && app->cameraPointerId_ < 0) {
+      app->cameraPointerId_ = id;
+      app->cameraTouchStarted_ = true;
+    }
+    if (id == app->imguiPointerId_) {
+      io.AddMousePosEvent(x, y);
+      if (isDown || isUp) {
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, isDown);
       }
-
-      LLOGD("Touch down: %.2f, %.2f (ImGui captured: %d)", x, y, app->imguiCapturedTouch_);
-      return 1;
-
-    case AMOTION_EVENT_ACTION_MOVE:
-      io.MousePos = ImVec2(x / app->cfg_.framebufferScalar, y / app->cfg_.framebufferScalar);
-      app->mouseState_.pos.x = normalizedX;
-      app->mouseState_.pos.y = normalizedY;
-      return 1;
-
-    case AMOTION_EVENT_ACTION_UP:
-    case AMOTION_EVENT_ACTION_CANCEL:
-      // Keep position valid for the up event so ImGui can process the click
-      io.MousePos = ImVec2(x / app->cfg_.framebufferScalar, y / app->cfg_.framebufferScalar);
-      io.MouseDown[0] = false;
-
-      app->mouseState_.pressedLeft = false;
-      app->imguiCapturedTouch_ = false;
-      LLOGD("Touch up: %.2f, %.2f", x, y);
-      return 1;
+      app->imguiPointerPos_ = pos;
+      if (isUp) {
+        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); // a frame after the release, so that nothing stays hovered
+        app->imguiPointerId_ = -1;
+      }
+    }
+    if (id == app->cameraPointerId_) {
+      app->mouseState_.pos = pos;
+      if (isUp) {
+        app->cameraPointerId_ = -1;
+        app->touchReleased_ = true;
+      }
     }
   }
 
-  return 0;
+  return 1;
 }
 
 } // extern "C"
@@ -676,19 +670,27 @@ void VulkanApp::run(DrawFrameFunc drawFrame) {
     if (hasWindow) {
       const float ratio = width_ / (float)height_;
 
-      const bool justPressed = mouseState_.pressedLeft && !imguiLastPressedLeft_;
-
-      positioner_.update(
-          deltaSeconds, mouseState_.pos, ImGui::GetIO().WantCaptureMouse ? false : (mouseState_.pressedLeft && !justPressed));
-
-      // clear ImGui hover state one frame after touch ends
-      if (imguiClearMouseNextFrame_) {
-        ImGui::GetIO().MousePos = ImVec2(-FLT_MAX, -FLT_MAX);
-        imguiClearMouseNextFrame_ = false;
+      // the last frame has hit-tested ImGui's touch: one that missed ImGui windows goes to the camera, unless it has ended already
+      ImGuiIO& io = ImGui::GetIO();
+      if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !io.WantCaptureMouse) {
+        if (imguiPointerId_ < 0) {
+          touchReleased_ = true;
+        } else {
+          if (cameraPointerId_ < 0) {
+            cameraPointerId_ = imguiPointerId_;
+            cameraTouchStarted_ = true;
+            mouseState_.pos = imguiPointerPos_;
+          }
+          io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+          io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+          imguiPointerId_ = -1;
+        }
       }
+      // a new camera touch rotates from the next frame on, after the positioner has caught up with it
+      mouseState_.pressedLeft = cameraPointerId_ >= 0 && !cameraTouchStarted_;
+      cameraTouchStarted_ = false;
 
-      imguiClearMouseNextFrame_ = !mouseState_.pressedLeft && imguiLastPressedLeft_;
-      imguiLastPressedLeft_ = mouseState_.pressedLeft;
+      positioner_.update(deltaSeconds, mouseState_.pos, mouseState_.pressedLeft);
 
       const RenderView view = {
           .viewport = {0.0f, 0.0f, (float)width_, (float)height_, 0.0f, 1.0f},
@@ -697,6 +699,7 @@ void VulkanApp::run(DrawFrameFunc drawFrame) {
           .aspectRatio = ratio,
       };
       drawFrame({&view, 1}, deltaSeconds);
+      touchReleased_ = false;
     }
     if (ALooper_pollOnce(hasWindow ? 0 : -1, nullptr, &events, (void**)&source) >= 0) {
       if (source) {
