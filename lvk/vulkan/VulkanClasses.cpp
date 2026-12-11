@@ -1078,9 +1078,15 @@ VkImageView lvk::VulkanImage::createImageView(VkDevice device,
                                               const char* debugName) const {
   LVK_PROFILER_FUNCTION_COLOR(LVK_PROFILER_COLOR_CREATE);
 
+  // a mutable-format image's usage may need features its view format lacks
+  const VkImageViewUsageCreateInfo usageInfo = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+      .pNext = ycbcr,
+      .usage = vkUsageFlags_,
+  };
   const VkImageViewCreateInfo ci = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-      .pNext = ycbcr,
+      .pNext = isMutableFormat_ ? (const void*)&usageInfo : ycbcr,
       .flags = flags,
       .image = vkImage_,
       .viewType = type,
@@ -5493,6 +5499,10 @@ lvk::Holder<lvk::TextureHandle> lvk::VulkanContext::createTexture(const TextureD
     }
   }
 
+  if (desc.mutableFormat) {
+    vkCreateFlags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+  }
+
   LVK_ASSERT_MSG(numLevels > 0, "The image must contain at least one mip-level");
   LVK_ASSERT_MSG(numLayers > 0, "The image must contain at least one layer");
   LVK_ASSERT_MSG(vkSamples > 0, "The image must contain at least one sample");
@@ -5523,10 +5533,12 @@ lvk::Holder<lvk::TextureHandle> lvk::VulkanContext::createTexture(const TextureD
 
   lvk::VulkanImage image = {
       .vkUsageFlags_ = usageFlags,
+      .vkUsageFlagsImage_ = usageFlags,
       .vkExtent_ = vkExtent,
       .vkType_ = vkImageType,
       .vkImageFormat_ = vkFormat,
       .vkSamples_ = vkSamples,
+      .isMutableFormat_ = desc.mutableFormat,
       .numLevels_ = numLevels,
       .numLayers_ = numLayers,
       .isDepthFormat_ = VulkanImage::isDepthFormat(vkFormat),
@@ -5808,6 +5820,34 @@ lvk::Holder<lvk::TextureHandle> lvk::VulkanContext::createTextureView(lvk::Textu
                                                        plane);
     image.vkImageFormat_ = planeFormat;
     image.vkExtent_ = VkExtent3D{extent.width, extent.height, 1u};
+  }
+
+  const lvk::Format format = vkFormatToFormat(image.vkImageFormat_);
+  const bool isReinterpreted = desc.format != Format_Invalid && desc.format != format;
+
+  if (isReinterpreted) {
+    const bool isSinglePlaneColor = !lvk::isDepthOrStencilFormat(desc.format) && lvk::getNumImagePlanes(desc.format) == 1 &&
+                                    !lvk::isDepthOrStencilFormat(format) && lvk::getNumImagePlanes(format) == 1;
+    const bool isCompatible = isSinglePlaneColor && !isPlaneView &&
+                              lvk::getTextureBytesPerLayer(4, 4, desc.format, 0) == lvk::getTextureBytesPerLayer(4, 4, format, 0);
+    if (!LVK_VERIFY(image.isMutableFormat_ && isCompatible)) {
+      Result::setResult(outResult,
+                        Result::Code::ArgumentOutOfRange,
+                        "A view format needs TextureDesc::mutableFormat and a color format of the texture's size");
+      return {};
+    }
+    const VkFormat viewFormat = formatToVkFormat(desc.format);
+    VkFormatProperties2 props = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2};
+    vkGetPhysicalDeviceFormatProperties2(vkPhysicalDevice_, viewFormat, &props);
+    // the view gets only the usage its own format supports, so a UNORM storage texture can have an sRGB sampled view
+    const VkFormatFeatureFlags features = props.formatProperties.optimalTilingFeatures;
+    const VkImageUsageFlags unsupportedUsage =
+        (features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT ? 0u : VK_IMAGE_USAGE_SAMPLED_BIT) |
+        (features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT ? 0u : VK_IMAGE_USAGE_STORAGE_BIT) |
+        (features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT ? 0u : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+    image.vkImageFormat_ = viewFormat;
+    image.vkFormatProperties_ = props.formatProperties;
+    image.vkUsageFlags_ = image.vkUsageFlagsImage_ & ~unsupportedUsage;
   }
 
   VkImageViewType vkImageViewType = VK_IMAGE_VIEW_TYPE_MAX_ENUM;

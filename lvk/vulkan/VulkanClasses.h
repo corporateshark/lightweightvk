@@ -105,7 +105,8 @@ struct VulkanImage final {
 
  public:
   VkImage vkImage_ = VK_NULL_HANDLE;
-  VkImageUsageFlags vkUsageFlags_ = 0;
+  VkImageUsageFlags vkUsageFlags_ = 0; // what this view's format supports out of `vkUsageFlagsImage_`
+  VkImageUsageFlags vkUsageFlagsImage_ = 0; // the usage the VkImage was created with
   VkDeviceMemory vkMemory_[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
   VmaAllocation vmaAllocation_ = VK_NULL_HANDLE;
   VkFormatProperties vkFormatProperties_ = {};
@@ -116,6 +117,7 @@ struct VulkanImage final {
   void* mappedPtr_ = nullptr;
   bool isSwapchainImage_ = false;
   bool isOwningVkImage_ = true;
+  bool isMutableFormat_ = false; // `TextureDesc::mutableFormat`
   bool isResolveAttachment = false; // autoset by cmdBeginRendering() for extra synchronization
   uint32_t numLevels_ = 1u;
   uint32_t numLayers_ = 1u;

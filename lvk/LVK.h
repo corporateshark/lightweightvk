@@ -1038,6 +1038,7 @@ struct TextureDesc {
   uint32_t numMipLevels = 1;
   StorageType storage = StorageType_Device;
   ComponentMapping components = {};
+  bool mutableFormat = false; // views can reinterpret it as any color format of the same size; may disable compression
   const void* data = nullptr;
   uint32_t dataNumMipLevels = 1; // how many mip-levels we want to upload
   bool generateMipmaps = false; // generate mip-levels immediately, valid only with non-null data
@@ -1064,6 +1065,7 @@ struct TextureViewDesc {
   uint32_t numMipLevels = 1;
   ComponentMapping components = {};
   TextureAspect aspect = TextureAspect_Default;
+  Format format = Format_Invalid; // another format of the same size needs `TextureDesc::mutableFormat`; Format_Invalid inherits it
 };
 
 enum AccelStructType : uint8_t {
