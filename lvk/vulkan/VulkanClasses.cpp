@@ -31,7 +31,7 @@
 // clang-format off
 #if defined(LVK_WITH_TRACY_GPU)
   #include "tracy/TracyVulkan.hpp"
-  #define LVK_PROFILER_GPU_ZONE(name, ctx, cmdBuffer, color) TracyVkZoneC(ctx->pimpl_->tracyVkCtx_, cmdBuffer, name, color);
+  #define LVK_PROFILER_GPU_ZONE(name, ctx, cmdBuffer, color) TracyVkZoneC(ctx->pimpl_->tracyVkCtx_, cmdBuffer, name, color)
 #else
   #define LVK_PROFILER_GPU_ZONE(name, ctx, cmdBuffer, color)
 #endif // LVK_WITH_TRACY_GPU
@@ -9450,7 +9450,7 @@ lvk::Result lvk::VulkanContext::initContext(const HWDeviceDesc& desc) {
                                                      vkGetCalibratedTimestampsKHR);
     } else {
       pimpl_->tracyVkCtx_ = TracyVkContext(vkPhysicalDevice_, vkDevice_, deviceQueues_.graphicsQueue, pimpl_->tracyCommandBuffer_);
-    };
+    }
   }
   LVK_ASSERT(pimpl_->tracyVkCtx_);
 #endif // LVK_WITH_TRACY_GPU
