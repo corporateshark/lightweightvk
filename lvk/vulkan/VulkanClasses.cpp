@@ -7546,6 +7546,7 @@ lvk::ShaderModuleState lvk::VulkanContext::createShaderModuleFromGLSL(ShaderStag
           "#extension GL_EXT_buffer_reference_uvec2 : require\n"
           "#extension GL_EXT_debug_printf : enable\n"
           "#extension GL_EXT_nonuniform_qualifier : require\n"
+          "#extension GL_EXT_samplerless_texture_functions : require\n"
           "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require\n"
           "#extension GL_EXT_mesh_shader : require\n";
       addCode("gl_PrimitiveShadingRateEXT", "#extension GL_EXT_fragment_shading_rate : require\n");
