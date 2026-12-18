@@ -1123,9 +1123,6 @@ void lvk::VulkanImage::transitionLayout(VkCommandBuffer commandBuffer,
   dst.stage |= extraDstStage.stage;
   dst.access |= extraDstStage.access;
 
-  src = stripGraphicsStageAccess(src, computeOnlyQueue);
-  dst = stripGraphicsStageAccess(dst, computeOnlyQueue);
-
   if (isDepthAttachment() && isResolveAttachment) {
     // https://registry.khronos.org/vulkan/specs/latest/html/vkspec.html#renderpass-resolve-operations
     src.stage |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -1133,6 +1130,10 @@ void lvk::VulkanImage::transitionLayout(VkCommandBuffer commandBuffer,
     src.access |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
     dst.access |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
   }
+
+  // last: a compute-only queue supports none of the graphics stages added above either
+  src = stripGraphicsStageAccess(src, computeOnlyQueue);
+  dst = stripGraphicsStageAccess(dst, computeOnlyQueue);
 
   const VkImageMemoryBarrier2 barrier = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
@@ -2781,7 +2782,9 @@ void lvk::CommandBuffer::cmdBeginRendering(const lvk::RenderPass& renderPass, co
   cmdTransitionToGeneral(deps.storageImages, {});
 
   for (size_t i = 0; i != deps.buffers.size(); i++) {
-    VkPipelineStageFlags2 dstStageFlags = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    VkPipelineStageFlags2 dstStageFlags =
+        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+        (ctx_->has_EXT_mesh_shader_ ? VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT : 0);
     const lvk::VulkanBuffer* buf = ctx_->buffersPool_.get(deps.buffers[i]);
     LVK_ASSERT(buf);
     if ((buf->vkUsageFlags_ & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) || (buf->vkUsageFlags_ & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) {
