@@ -4913,7 +4913,9 @@ lvk::VulkanContext::~VulkanContext() {
   if (vkDevice_) {
     VK_ASSERT(vkDeviceWaitIdle(vkDevice_));
 #if defined(LVK_WITH_TRACY_GPU)
-    TracyVkDestroy(pimpl_->tracyVkCtx_);
+    if (pimpl_->tracyVkCtx_) {
+      TracyVkDestroy(pimpl_->tracyVkCtx_);
+    }
     if (pimpl_->tracyCommandPool_) {
       vkDestroyCommandPool(vkDevice_, pimpl_->tracyCommandPool_, nullptr);
     }
