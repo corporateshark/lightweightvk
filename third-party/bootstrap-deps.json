@@ -310,7 +310,7 @@
     "source": {
         "type": "git",
         "url": "https://github.com/rokuz/ai-ml-emulation-layer-for-vulkan.git",
-        "revision": "ml-layers-2026.11.26.3",
+        "revision": "93f7662f195261aed42e4cc27bf466b041b24024",
         "recursive": false
     }
 },
