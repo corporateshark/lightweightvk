@@ -4911,37 +4911,14 @@ lvk::VulkanContext::~VulkanContext() {
   LVK_PROFILER_FUNCTION();
 
   if (vkDevice_) {
-    destroyDevice();
-  }
-
-  if (vkSurface_) {
-    vkDestroySurfaceKHR(vkInstance_, vkSurface_, nullptr);
-  }
-  if (vkDebugUtilsMessenger_) {
-    vkDestroyDebugUtilsMessengerEXT(vkInstance_, vkDebugUtilsMessenger_, nullptr);
-  }
-  if (vkInstance_) {
-    vkDestroyInstance(vkInstance_, nullptr);
-  }
-
-#if defined(LVK_WITH_SLANG) && LVK_WITH_SLANG
-  destroySlangGlobalSession(pimpl_->slangGlobalSession_);
-#endif // defined(LVK_WITH_SLANG) && LVK_WITH_SLANG
-
-  glslang_finalize_process();
-
-  LLOGL("Vulkan graphics pipelines created: %u\n", VulkanPipelineBuilder::getNumPipelinesCreated());
-}
-
-void lvk::VulkanContext::destroyDevice() {
-  VK_ASSERT(vkDeviceWaitIdle(vkDevice_));
-
+    VK_ASSERT(vkDeviceWaitIdle(vkDevice_));
 #if defined(LVK_WITH_TRACY_GPU)
-  TracyVkDestroy(pimpl_->tracyVkCtx_);
-  if (pimpl_->tracyCommandPool_) {
-    vkDestroyCommandPool(vkDevice_, pimpl_->tracyCommandPool_, nullptr);
-  }
+    TracyVkDestroy(pimpl_->tracyVkCtx_);
+    if (pimpl_->tracyCommandPool_) {
+      vkDestroyCommandPool(vkDevice_, pimpl_->tracyCommandPool_, nullptr);
+    }
 #endif // LVK_WITH_TRACY_GPU
+  }
 
   stagingDevice_.reset(nullptr);
   swapchain_.reset(nullptr); // swapchain has to be destroyed prior to Surface
@@ -4992,7 +4969,9 @@ void lvk::VulkanContext::destroyDevice() {
   }
 
   // manually destroy the dummy sampler
-  vkDestroySampler(vkDevice_, samplersPool_.objects_.front(), nullptr);
+  if (!samplersPool_.objects_.empty()) {
+    vkDestroySampler(vkDevice_, samplersPool_.objects_.front(), nullptr);
+  }
   samplersPool_.clear();
   computePipelinesPool_.clear();
   renderPipelinesPool_.clear();
@@ -5004,20 +4983,38 @@ void lvk::VulkanContext::destroyDevice() {
   immediateCompute_.reset(nullptr);
   immediate_.reset(nullptr);
 
-  for (const DescriptorSet& dset : DSets_) {
-    vkDestroyDescriptorPool(vkDevice_, dset.vkDPool, nullptr);
-    vkDestroyDescriptorSetLayout(vkDevice_, dset.vkDSL, nullptr);
-  }
-  vkDestroyDescriptorSetLayout(vkDevice_, dslInputAttachments_, nullptr);
-  vkDestroyPipelineCache(vkDevice_, pipelineCache_, nullptr);
+  if (vkDevice_) {
+    for (const DescriptorSet& dset : DSets_) {
+      vkDestroyDescriptorPool(vkDevice_, dset.vkDPool, nullptr);
+      vkDestroyDescriptorSetLayout(vkDevice_, dset.vkDSL, nullptr);
+    }
+    vkDestroyDescriptorSetLayout(vkDevice_, dslInputAttachments_, nullptr);
+    vkDestroyPipelineCache(vkDevice_, pipelineCache_, nullptr);
 
-  // Clean up VMA
-  if (LVK_VULKAN_USE_VMA) {
-    vmaDestroyAllocator(pimpl_->vma_);
+    // Clean up VMA
+    if (LVK_VULKAN_USE_VMA) {
+      vmaDestroyAllocator(pimpl_->vma_);
+    }
+
+    // Device has to be destroyed prior to Instance
+    vkDestroyDevice(vkDevice_, nullptr);
   }
 
-  // Device has to be destroyed prior to Instance
-  vkDestroyDevice(vkDevice_, nullptr);
+  if (vkSurface_) {
+    vkDestroySurfaceKHR(vkInstance_, vkSurface_, nullptr);
+  }
+  if (vkDebugUtilsMessenger_) {
+    vkDestroyDebugUtilsMessengerEXT(vkInstance_, vkDebugUtilsMessenger_, nullptr);
+  }
+  vkDestroyInstance(vkInstance_, nullptr);
+
+#if defined(LVK_WITH_SLANG) && LVK_WITH_SLANG
+  destroySlangGlobalSession(pimpl_->slangGlobalSession_);
+#endif // defined(LVK_WITH_SLANG) && LVK_WITH_SLANG
+
+  glslang_finalize_process();
+
+  LLOGL("Vulkan graphics pipelines created: %u\n", VulkanPipelineBuilder::getNumPipelinesCreated());
 }
 
 lvk::ICommandBuffer& lvk::VulkanContext::acquireCommandBuffer(bool dedicatedCompute) {

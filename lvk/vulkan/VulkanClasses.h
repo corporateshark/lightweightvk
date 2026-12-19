@@ -895,7 +895,6 @@ class VulkanContext final : public IContext {
   };
 
   lvk::Result createInstance();
-  void destroyDevice();
   void createSurface(void* window, void* display);
   void createHeadlessSurface();
   void querySurfaceCapabilities();
