@@ -42,7 +42,15 @@ double glfwGetTime();
 #if !defined(GLM_ENABLE_EXPERIMENTAL)
 #define GLM_ENABLE_EXPERIMENTAL
 #endif
+// glm/gtx/bit.hpp puts [[nodiscard]] after __declspec(deprecated), which MSVC ignores with a warning
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 5240)
+#endif
 #include <glm/ext.hpp>
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 #include <glm/glm.hpp>
 #include <shared/Camera.h>
 #include <shared/UtilsFPS.h>
