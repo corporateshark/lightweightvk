@@ -1594,6 +1594,7 @@ struct ContextConfig {
   bool enableValidationGpuAV = true;
   bool enableValidationSync = true;
   bool generateSPIRVDebugInfo = true;
+  bool createSlangGlobalSession = false; // create the Slang global session with the context, not lazily on the first Slang compile
   lvk::ColorSpace swapchainRequestedColorSpace = lvk::ColorSpace_SRGB_NONLINEAR;
   bool swapchainUseSurfacePreTransform = false; // apps should rotate their own output based on getSwapchainSurfaceTransform()
   TextureUsageFlags swapchainUsageFlags = TextureUsageBits_Attachment;

@@ -4893,6 +4893,12 @@ lvk::VulkanContext::VulkanContext(const lvk::ContextConfig& config, void* window
 
   glslang_initialize_process();
 
+#if defined(LVK_WITH_SLANG) && LVK_WITH_SLANG
+  if (config_.createSlangGlobalSession) {
+    (void)LVK_VERIFY(createSlangGlobalSession(pimpl_->slangGlobalSession_).isOk());
+  }
+#endif // defined(LVK_WITH_SLANG) && LVK_WITH_SLANG
+
   if (!LVK_VERIFY(createInstance().isOk())) {
     LLOGW("createInstance() failed\n");
     exit(255);

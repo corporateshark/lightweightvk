@@ -1062,15 +1062,9 @@ lvk::Result lvk::compileShaderSlang(slang::IGlobalSession*& slangGlobalSession,
 
 #if defined(LVK_WITH_SLANG) && LVK_WITH_SLANG
   if (!slangGlobalSession) {
-    Slang::ComPtr<slang::IGlobalSession> globalSession;
-    // `enableGLSL` makes the `glsl` module importable, which our shader preamble needs to restore overloaded GLSL-style matrix operators
-    const SlangGlobalSessionDesc globalSessionDesc = {
-        .enableGLSL = true,
-    };
-    if (SLANG_FAILED(slang::createGlobalSession(&globalSessionDesc, globalSession.writeRef()))) {
-      return Result(Result::Code::RuntimeError, "slang::createGlobalSession() failed");
+    if (const Result result = createSlangGlobalSession(slangGlobalSession); !LVK_VERIFY(result.isOk())) {
+      return result;
     }
-    slangGlobalSession = globalSession.detach();
   }
 
   const slang::CompilerOptionEntry compilerOptions[] = {
@@ -1219,6 +1213,26 @@ lvk::Result lvk::compileShaderSlang(slang::IGlobalSession*& slangGlobalSession,
 #else
   LVK_ASSERT_MSG(false, "No Slang support available");
   return Result(Result::Code::RuntimeError, "No Slang support available");
+#endif // defined(LVK_WITH_SLANG) && LVK_WITH_SLANG
+}
+
+lvk::Result lvk::createSlangGlobalSession(slang::IGlobalSession*& outSlangGlobalSession) {
+  LVK_ASSERT(!outSlangGlobalSession);
+
+#if defined(LVK_WITH_SLANG) && LVK_WITH_SLANG
+  Slang::ComPtr<slang::IGlobalSession> globalSession;
+  // `enableGLSL` makes the `glsl` module importable, which our shader preamble needs to restore overloaded GLSL-style matrix operators
+  const SlangGlobalSessionDesc globalSessionDesc = {
+      .enableGLSL = true,
+  };
+  if (SLANG_FAILED(slang::createGlobalSession(&globalSessionDesc, globalSession.writeRef()))) {
+    return Result(Result::Code::RuntimeError, "slang::createGlobalSession() failed");
+  }
+  outSlangGlobalSession = globalSession.detach();
+  return Result();
+#else
+  outSlangGlobalSession = nullptr;
+  return Result(Result::Code::RuntimeError, "LVK is built without Slang (LVK_WITH_SLANG)");
 #endif // defined(LVK_WITH_SLANG) && LVK_WITH_SLANG
 }
 

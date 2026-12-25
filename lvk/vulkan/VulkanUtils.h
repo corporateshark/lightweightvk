@@ -111,6 +111,7 @@ Result compileShaderSlang(slang::IGlobalSession*& slangGlobalSession,
                           const char* entryPointName,
                           std::vector<uint8_t>* outSPIRV);
 Result optimizeSPIRV(std::vector<uint8_t>& inoutSPIRV);
+Result createSlangGlobalSession(slang::IGlobalSession*& outSlangGlobalSession);
 void destroySlangGlobalSession(slang::IGlobalSession* slangGlobalSession);
 
 VkSamplerCreateInfo samplerStateDescToVkSamplerCreateInfo(const lvk::SamplerStateDesc& desc, const VkPhysicalDeviceLimits& limits);
