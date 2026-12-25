@@ -696,6 +696,8 @@ class VulkanContext final : public IContext {
   Holder<RenderPipelineHandle> createRenderPipeline(const RenderPipelineDesc& desc, Result* outResult) override;
   Holder<RayTracingPipelineHandle> createRayTracingPipeline(const RayTracingPipelineDesc& desc, Result* outResult = nullptr) override;
   Holder<ShaderModuleHandle> createShaderModule(const ShaderModuleDesc& desc, Result* outResult) override;
+  [[nodiscard]] ldr::Span<const uint8_t> compileShaderToSPIRV(const ShaderModuleDesc& desc, Result* outResult) const override;
+  void freeSPIRV(ldr::Span<const uint8_t> spirv) const override;
 
   Holder<QueryPoolHandle> createQueryPool(uint32_t numQueries, const char* debugName, Result* outResult) override;
 
@@ -911,17 +913,12 @@ class VulkanContext final : public IContext {
   VkDescriptorSet getTensorDescriptorSet(DataGraphPipelineState& state, const ldr::Span<const TensorHandle>& tensors);
   void destroyDataGraphPipelineState(DataGraphPipelineState& state);
   ShaderModuleState createShaderModuleFromSPIRV(const void* spirv, size_t numBytes, const char* debugName, Result* outResult) const;
-  ShaderModuleState createShaderModuleFromGLSL(ShaderStage stage,
-                                               const char* source,
-                                               bool optimizeSPIRV,
-                                               const char* debugName,
-                                               Result* outResult) const;
-  ShaderModuleState createShaderModuleFromSlang(ShaderStage stage,
-                                                const char* source,
-                                                const char* entryPointName,
-                                                bool optimizeSPIRV,
-                                                const char* debugName,
-                                                Result* outResult) const;
+  Result compileGLSL(ShaderStage stage, const char* source, bool optimizeSPIRV, std::vector<uint8_t>* outSPIRV) const;
+  Result compileSlang(ShaderStage stage,
+                      const char* source,
+                      const char* entryPointName,
+                      bool optimizeSPIRV,
+                      std::vector<uint8_t>* outSPIRV) const;
   const VkSamplerYcbcrConversionInfo* getOrCreateYcbcrConversionInfo(lvk::Format format);
   VkSampler getOrCreateYcbcrSampler(lvk::Format format);
   void addNextPhysicalDeviceProperties(void* properties);

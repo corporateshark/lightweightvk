@@ -1439,6 +1439,9 @@ class IContext {
   [[nodiscard]] virtual Holder<RayTracingPipelineHandle> createRayTracingPipeline(const RayTracingPipelineDesc& desc,
                                                                                   Result* outResult = nullptr) = 0;
   [[nodiscard]] virtual Holder<ShaderModuleHandle> createShaderModule(const ShaderModuleDesc& desc, Result* outResult = nullptr) = 0;
+  // thread-safe (for Slang, see ContextConfig::createSlangGlobalSession); release the result with freeSPIRV()
+  [[nodiscard]] virtual ldr::Span<const uint8_t> compileShaderToSPIRV(const ShaderModuleDesc& desc, Result* outResult = nullptr) const = 0;
+  virtual void freeSPIRV(ldr::Span<const uint8_t> spirv) const = 0;
 
   [[nodiscard]] virtual Holder<QueryPoolHandle> createQueryPool(uint32_t numQueries,
                                                                 const char* debugName,

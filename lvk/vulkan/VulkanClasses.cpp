@@ -7472,18 +7472,44 @@ lvk::Format lvk::VulkanContext::getFormat(TextureHandle handle) const {
   return vkFormatToFormat(texturesPool_.get(handle)->vkImageFormat_);
 }
 
-lvk::Holder<lvk::ShaderModuleHandle> lvk::VulkanContext::createShaderModule(const ShaderModuleDesc& desc, Result* outResult) {
-  Result result;
+ldr::Span<const uint8_t> lvk::VulkanContext::compileShaderToSPIRV(const ShaderModuleDesc& desc, Result* outResult) const {
+  if (desc.dataSize) {
+    Result::setResult(outResult, Result::Code::ArgumentOutOfRange, "Expecting GLSL or Slang source code");
+    return {};
+  }
   auto isSlang = [](const char* code) {
     if (!code)
       return false;
     return strstr(code, "[shader(\"") != nullptr;
   };
-  ShaderModuleState sm =
-      desc.dataSize ? createShaderModuleFromSPIRV(desc.data, desc.dataSize, desc.debugName, &result) // binary
-      : isSlang(desc.data) // text
-          ? createShaderModuleFromSlang(desc.stage, desc.data, desc.entryPointName, desc.optimizeSPIRV, desc.debugName, &result)
-          : createShaderModuleFromGLSL(desc.stage, desc.data, desc.optimizeSPIRV, desc.debugName, &result);
+  std::vector<uint8_t> spirv;
+  const Result result = isSlang(desc.data) ? compileSlang(desc.stage, desc.data, desc.entryPointName, desc.optimizeSPIRV, &spirv)
+                                           : compileGLSL(desc.stage, desc.data, desc.optimizeSPIRV, &spirv);
+  Result::setResult(outResult, result);
+  if (!result.isOk() || spirv.empty()) {
+    return {};
+  }
+  uint8_t* data = (uint8_t*)malloc(spirv.size());
+  memcpy(data, spirv.data(), spirv.size());
+  return {data, spirv.size()};
+}
+
+void lvk::VulkanContext::freeSPIRV(ldr::Span<const uint8_t> spirv) const {
+  free((void*)spirv.data());
+}
+
+lvk::Holder<lvk::ShaderModuleHandle> lvk::VulkanContext::createShaderModule(const ShaderModuleDesc& desc, Result* outResult) {
+  Result result;
+  ShaderModuleState sm;
+  if (desc.dataSize) { // binary
+    sm = createShaderModuleFromSPIRV(desc.data, desc.dataSize, desc.debugName, &result);
+  } else {
+    const ldr::Span<const uint8_t> spirv = compileShaderToSPIRV(desc, &result);
+    if (result.isOk()) {
+      sm = createShaderModuleFromSPIRV(spirv.data(), spirv.size(), desc.debugName, &result);
+    }
+    freeSPIRV(spirv);
+  }
 
   if (!result.isOk()) {
     Result::setResult(outResult, result);
@@ -7533,11 +7559,10 @@ lvk::ShaderModuleState lvk::VulkanContext::createShaderModuleFromSPIRV(const voi
   };
 }
 
-lvk::ShaderModuleState lvk::VulkanContext::createShaderModuleFromGLSL(ShaderStage stage,
-                                                                      const char* source,
-                                                                      bool optimizeSPIRV,
-                                                                      const char* debugName,
-                                                                      Result* outResult) const {
+lvk::Result lvk::VulkanContext::compileGLSL(ShaderStage stage,
+                                            const char* source,
+                                            bool optimizeSPIRV,
+                                            std::vector<uint8_t>* outSPIRV) const {
   const VkShaderStageFlagBits vkStage = shaderStageToVkShaderStage(stage);
   LVK_ASSERT(vkStage != VK_SHADER_STAGE_FLAG_BITS_MAX_ENUM);
   LVK_ASSERT(source);
@@ -7545,8 +7570,7 @@ lvk::ShaderModuleState lvk::VulkanContext::createShaderModuleFromGLSL(ShaderStag
   std::string sourcePatched;
 
   if (!source || !*source) {
-    Result::setResult(outResult, Result::Code::ArgumentOutOfRange, "Shader source is empty");
-    return {};
+    return Result(Result::Code::ArgumentOutOfRange, "Shader source is empty");
   }
 
   auto addCode = [source, &sourcePatched](const char* substr, const char* code) -> void {
@@ -7682,27 +7706,24 @@ lvk::ShaderModuleState lvk::VulkanContext::createShaderModuleFromGLSL(ShaderStag
   const glslang_resource_t glslangResource =
       lvk::getGlslangResource(getVkPhysicalDeviceProperties().limits, has_EXT_mesh_shader_ ? &vkMeshShaderProperties_ : nullptr);
 
-  std::vector<uint8_t> spirv;
-  lvk::Result::setResult(outResult,
-                         lvk::compileShaderGlslang(stage, source, &spirv, config_.generateSPIRVDebugInfo, &glslangResource, optimizeSPIRV));
-  if (optimizeSPIRV) {
-    lvk::optimizeSPIRV(spirv);
+  const Result result =
+      lvk::compileShaderGlslang(stage, source, outSPIRV, config_.generateSPIRVDebugInfo, &glslangResource, optimizeSPIRV);
+  if (result.isOk() && optimizeSPIRV) {
+    lvk::optimizeSPIRV(*outSPIRV);
   }
 
-  return createShaderModuleFromSPIRV(spirv.data(), spirv.size(), debugName, outResult);
+  return result;
 }
 
-lvk::ShaderModuleState lvk::VulkanContext::createShaderModuleFromSlang(ShaderStage stage,
-                                                                       const char* source,
-                                                                       const char* entryPointName,
-                                                                       bool optimizeSPIRV,
-                                                                       const char* debugName,
-                                                                       Result* outResult) const {
+lvk::Result lvk::VulkanContext::compileSlang(ShaderStage stage,
+                                             const char* source,
+                                             const char* entryPointName,
+                                             bool optimizeSPIRV,
+                                             std::vector<uint8_t>* outSPIRV) const {
   std::string sourcePatched;
 
   if (!source || !*source) {
-    Result::setResult(outResult, Result::Code::ArgumentOutOfRange, "Shader source is empty");
-    return {};
+    return Result(Result::Code::ArgumentOutOfRange, "Shader source is empty");
   }
 
   auto addCode = [source, &sourcePatched](const char* substr, const char* code) -> void {
@@ -7796,13 +7817,12 @@ lvk::ShaderModuleState lvk::VulkanContext::createShaderModuleFromSlang(ShaderSta
     source = sourcePatched.c_str();
   }
 
-  std::vector<uint8_t> spirv;
-  lvk::Result::setResult(outResult, lvk::compileShaderSlang(pimpl_->slangGlobalSession_, stage, source, entryPointName, &spirv));
-  if (optimizeSPIRV) {
-    lvk::optimizeSPIRV(spirv);
+  const Result result = lvk::compileShaderSlang(pimpl_->slangGlobalSession_, stage, source, entryPointName, outSPIRV);
+  if (result.isOk() && optimizeSPIRV) {
+    lvk::optimizeSPIRV(*outSPIRV);
   }
 
-  return createShaderModuleFromSPIRV(spirv.data(), spirv.size(), debugName, outResult);
+  return result;
 }
 
 lvk::Format lvk::VulkanContext::getSwapchainFormat() const {
