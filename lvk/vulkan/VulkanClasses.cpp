@@ -8955,9 +8955,6 @@ lvk::Result lvk::VulkanContext::initContext(const HWDeviceDesc& desc) {
       .taskShader = VK_TRUE,
       .meshShader = VK_TRUE,
       .multiviewMeshShader = vkMeshShaderFeatures_.multiviewMeshShader,
-      // VUID-VkPhysicalDeviceMeshShaderFeaturesEXT-primitiveFragmentShadingRateMeshShader-07033 requires `primitiveFragmentShadingRate`
-      .primitiveFragmentShadingRateMeshShader = vkMeshShaderFeatures_.primitiveFragmentShadingRateMeshShader &&
-                                                has_KHR_fragment_shading_rate_,
   };
   VkPhysicalDeviceProvokingVertexFeaturesEXT provokingVertexFeatures = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
@@ -9115,6 +9112,9 @@ lvk::Result lvk::VulkanContext::initContext(const HWDeviceDesc& desc) {
     addOptionalExtension(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME, has_EXT_fragment_density_map_, &fragmentDensityMapFeatures);
     addOptionalExtension(VK_EXT_FRAGMENT_DENSITY_MAP_2_EXTENSION_NAME, has_EXT_fragment_density_map2_, &fragmentDensityMap2Features);
   }
+  // VUID-VkPhysicalDeviceMeshShaderFeaturesEXT-primitiveFragmentShadingRateMeshShader-07033 requires `primitiveFragmentShadingRate`
+  meshShaderFeatures.primitiveFragmentShadingRateMeshShader =
+      vkMeshShaderFeatures_.primitiveFragmentShadingRateMeshShader && has_KHR_fragment_shading_rate_;
   addOptionalExtension(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME,
                        has_EXT_dynamic_rendering_unused_attachments_,
                        &dynamicRenderingUnusedAttachmentsFeatures);
